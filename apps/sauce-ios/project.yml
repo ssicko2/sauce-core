@@ -25,7 +25,6 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Xcode's Swift 5 language mode includes Swift 5.9 and newer toolchains.
         SWIFT_VERSION: "5.0"
-        SWIFT_INCLUDE_PATHS: '$(inherited) "$(PROJECT_DIR)/Generated/SauceCoreFFI.xcframework/ios-arm64/Headers"'
         CLANG_ENABLE_MODULES: YES
         DEAD_CODE_STRIPPING: YES
     dependencies:
