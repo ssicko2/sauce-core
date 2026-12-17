@@ -208,6 +208,11 @@ final class AudioHostEngine {
         }
     }
 
+    func clearNowPlaying() {
+        artwork = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
     func updateNowPlaying(_ asset: FfiSauceAsset, snapshot: FfiPlaybackSnapshot) {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: asset.displayTitle,

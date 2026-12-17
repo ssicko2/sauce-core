@@ -134,6 +134,10 @@ final class SyncController: ObservableObject {
 
     func isConnected(_ id: String) -> Bool { connected.contains(id) }
 
+    func reportPushFailure(_ error: Error) {
+        record("Saved locally. Sync failed. \(error.localizedDescription)", error: true)
+    }
+
     private func startPolling() {
         guard let core, poller == nil else { return }
         poller = Task { [weak self] in

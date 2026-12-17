@@ -2,7 +2,51 @@ import Foundation
 import Combine
 import UIKit
 
-enum SauceTab: Hashable { case library, player, sync }
+enum SauceTab: Hashable { case library, player, edit, sync }
+
+struct EditorRequest: Identifiable {
+    let id = UUID()
+    let trackID: String
+    let lyrics: Bool
+}
+
+enum TrackChange {
+    case metadata(FfiMetadataPatch)
+    case artwork(Data)
+    case lyrics(String, sidecar: Bool)
+}
+
+enum PlaylistChange {
+    case create(String, first: String?)
+    case add(String, tracks: [String])
+    case remove(String, track: String)
+    case delete(String)
+}
+
+struct EditorData {
+    let metadata: FfiTrackMetadata
+    let words: FfiLyricsData
+    let image: UIImage?
+}
+
+struct LibrarySnapshot {
+    let tracks: [FfiSauceAsset]
+    let lists: [FfiPlaylist]
+    let members: [String: [String]]
+
+    static func read(_ core: SauceCore) throws -> Self {
+        let tracks = try core.listAssets(kindFilter: nil, searchQuery: nil).sorted {
+            let comparison = $0.title.localizedStandardCompare($1.title)
+            return comparison == .orderedSame ? $0.sauceId < $1.sauceId : comparison == .orderedAscending
+        }
+        let lists = try core.listPlaylists()
+        var members: [String: [String]] = [:]
+        for list in lists {
+            members[list.playlistId] = try core.listPlaylistAssets(playlistId: list.playlistId).map(\.sauceId)
+        }
+        return Self(tracks: tracks, lists: lists, members: members)
+    }
+}
 
 @MainActor
 final class PlaybackClock: ObservableObject {
@@ -28,10 +72,23 @@ final class SauceAppStore: ObservableObject {
     @Published private(set) var cover: UIImage?
     @Published private(set) var lyrics: FfiLyricsData?
     @Published private(set) var playing = false
+    @Published private(set) var palette = CoverPalette.fallback
+    @Published private(set) var playlists = [FfiPlaylist]()
+    @Published private(set) var members = [String: [String]]()
+    @Published private(set) var editorRequest: EditorRequest?
+    @Published private(set) var savingID: String?
+    @Published private(set) var changingLibrary = false
+    @Published private(set) var toast: String?
+    @Published private(set) var shuffle = false
+    @Published var repeatOne = false
 
     let clock = PlaybackClock()
     let sync = SyncController()
     private let covers = CoverCache()
+    private let palettes = CoverPaletteExtractor()
+    private var queue = [String]()
+    private var originalOrder = [String]()
+    private var toastTask: Task<Void, Never>?
     private var core: SauceCore?
     private var audio: AudioHostEngine?
     private var files: FilesBookmarkManager?
@@ -56,7 +113,7 @@ final class SauceAppStore: ObservableObject {
                 let synced = docs.appendingPathComponent("Synced", isDirectory: true)
                 try fm.createDirectory(at: synced, withIntermediateDirectories: true)
                 let config = FfiCoreConfig(dbPath: support.appendingPathComponent("sauce.db").path,
-                                           syncDir: synced.path, deviceName: name, syncRole: .receiver,
+                                           syncDir: synced.path, deviceName: name, syncRole: .bidirectional,
                                            identityEncryptionKey: try KeychainKeyStore.loadOrCreate())
                 return (try SauceCore(config: config), docs)
             }.value
@@ -77,7 +134,7 @@ final class SauceAppStore: ObservableObject {
     }
 
     func updateLibrary(_ action: LibraryAction) {
-        guard !scanning, let files else { return }
+        guard !scanning, savingID == nil, !changingLibrary, let files else { return }
         scanning = true
         Task {
             defer { scanning = false }
@@ -103,13 +160,8 @@ final class SauceAppStore: ObservableObject {
         reloadTask?.cancel()
         reloadTask = Task {
             do {
-                let rows = try await Task.detached(priority: .utility) {
-                    try core.listAssets(kindFilter: nil, searchQuery: nil).sorted {
-                        let comparison = $0.title.localizedStandardCompare($1.title)
-                        return comparison == .orderedSame ? $0.sauceId < $1.sauceId : comparison == .orderedAscending
-                    }
-                }.value
-                if !Task.isCancelled { assets = rows }
+                let snapshot = try await Task.detached(priority: .utility) { try LibrarySnapshot.read(core) }.value
+                if !Task.isCancelled { apply(snapshot) }
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
             }
@@ -121,15 +173,37 @@ final class SauceAppStore: ObservableObject {
         return await covers.image(for: asset, pixels: 160, core: core)
     }
 
-    func select(_ asset: FfiSauceAsset) {
-        guard let core, loadingID == nil else { return }
+    private func apply(_ snapshot: LibrarySnapshot) {
+        assets = snapshot.tracks
+        playlists = snapshot.lists
+        members = snapshot.members
+    }
+
+    func select(_ asset: FfiSauceAsset, within tracks: [FfiSauceAsset]? = nil) {
+        guard loadingID == nil, savingID != asset.sauceId, !changingLibrary else { return }
+        originalOrder = (tracks ?? assets).map(\.sauceId)
+        orderQueue(start: asset.sauceId)
+        load(asset)
+    }
+
+    func toggleShuffle() {
+        shuffle.toggle()
+        if let current { orderQueue(start: current.sauceId) }
+    }
+
+    private func orderQueue(start: String) {
+        queue = shuffle ? [start] + originalOrder.filter { $0 != start }.shuffled() : originalOrder
+    }
+
+    private func load(_ asset: FfiSauceAsset) {
+        guard let core, loadingID == nil, savingID != asset.sauceId, !changingLibrary else { return }
         send(.pause)
         loadingID = asset.sauceId
         playAfterLoad = true
         Task {
             do {
                 let (snapshot, words, track) = try await Task.detached(priority: .userInitiated) {
-                    try FilesBookmarkManager.withFileAccess(asset.filePath) {
+                    try FilesBookmarkManager.withScopedAccess(for: asset.filePath) {
                         let loaded = try core.loadTrack(audioPath: asset.filePath, stemPaths: nil)
                         let text = try? core.loadLyrics(audioPath: asset.filePath)
                         // The smoke sender can supply just a filename. Fill missing
@@ -146,15 +220,10 @@ final class SauceAppStore: ObservableObject {
                 current = track
                 lyrics = words
                 clock.snapshot = snapshot
-                cover = nil
                 audio?.setArtwork(nil)
                 loadingID = nil
                 if playAfterLoad { send(.play) } else { publishPlayback() }
-                let image = await covers.image(for: asset, pixels: 1100, core: core)
-                guard current?.blake3Hash == asset.blake3Hash else { return }
-                cover = image
-                audio?.setArtwork(image)
-                publishPlayback()
+                await updateArtwork(for: track, core: core)
             } catch {
                 loadingID = nil
                 message = error.localizedDescription
@@ -193,10 +262,22 @@ final class SauceAppStore: ObservableObject {
         }
     }
 
-    private func skip(_ step: Int) {
-        guard !assets.isEmpty, loadingID == nil else { return }
-        let index = assets.firstIndex { $0.sauceId == current?.sauceId } ?? (step > 0 ? -1 : 0)
-        select(assets[(index + step + assets.count) % assets.count])
+    private func updateArtwork(for track: FfiSauceAsset, core: SauceCore) async {
+        let image = await covers.image(for: track, pixels: 1100, core: core)
+        let colors = await palettes.palette(for: track, cover: image)
+        guard current?.sauceId == track.sauceId, current?.version == track.version else { return }
+        cover = image
+        palette = colors
+        audio?.setArtwork(image)
+        publishPlayback()
+    }
+
+    private func skip(_ step: Int, automatic: Bool = false) {
+        guard !queue.isEmpty, loadingID == nil else { return }
+        let index = queue.firstIndex { $0 == current?.sauceId } ?? (step > 0 ? -1 : 0)
+        if automatic && index + step == queue.count { return }
+        let id = queue[(index + step + queue.count) % queue.count]
+        if let next = assets.first(where: { $0.sauceId == id }) { load(next) }
     }
 
     private func publishPlayback() {
@@ -219,10 +300,8 @@ final class SauceAppStore: ObservableObject {
                 self.clock.snapshot = state
                 guard state.isPlaying else {
                     self.send(.pause)
-                    if let index = self.assets.firstIndex(where: { $0.sauceId == self.current?.sauceId }),
-                       index + 1 < self.assets.count {
-                        self.select(self.assets[index + 1])
-                    }
+                    if self.repeatOne { self.send(.play) }
+                    else { self.skip(1, automatic: true) }
                     return
                 }
                 tick += 1
@@ -257,5 +336,176 @@ final class SauceAppStore: ObservableObject {
     deinit {
         ticker?.cancel()
         reloadTask?.cancel()
+        toastTask?.cancel()
+    }
+}
+
+extension SauceAppStore {
+    func openEditor(_ asset: FfiSauceAsset, lyrics: Bool = false) {
+        editorRequest = EditorRequest(trackID: asset.sauceId, lyrics: lyrics)
+        tab = .edit
+    }
+
+    private func showToast(_ text: String) {
+        toastTask?.cancel()
+        toast = text
+        toastTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.toast = nil
+        }
+    }
+
+    func playlistTracks(_ id: String) -> [FfiSauceAsset] {
+        let index = Dictionary(uniqueKeysWithValues: assets.map { ($0.sauceId, $0) })
+        return (members[id] ?? []).compactMap { index[$0] }
+    }
+
+    @discardableResult
+    func changePlaylist(_ action: PlaylistChange) async -> Bool {
+        guard let core, !changingLibrary else { return false }
+        changingLibrary = true
+        defer { changingLibrary = false }
+        do {
+            let confirmation = try await Task.detached(priority: .userInitiated) { () throws -> String in
+                switch action {
+                case .create(let name, let first):
+                    let list = try core.createPlaylist(name: name)
+                    if let first { try core.addAssetToPlaylist(playlistId: list.playlistId, sauceId: first) }
+                    return "Created \(list.name)"
+                case .delete(let id):
+                    try core.deletePlaylist(playlistId: id)
+                    return "Playlist deleted"
+                case .add(let id, let tracks):
+                    for track in tracks { try core.addAssetToPlaylist(playlistId: id, sauceId: track) }
+                    return tracks.count == 1 ? "Track added" : "\(tracks.count) tracks added"
+                case .remove(let id, let track):
+                    try core.removeAssetFromPlaylist(playlistId: id, sauceId: track)
+                    return "Removed from playlist"
+                }
+            }.value
+            reloadLibrary()
+            await reloadTask?.value
+            showToast(confirmation)
+            return true
+        } catch {
+            reloadLibrary()
+            message = error.localizedDescription
+            return false
+        }
+    }
+
+    func remove(_ track: FfiSauceAsset, deleteFile: Bool) async {
+        guard let core, !changingLibrary, !scanning, savingID == nil, loadingID == nil else { return }
+        changingLibrary = true
+        defer { changingLibrary = false }
+        let id = track.sauceId
+        do {
+            try await Task.detached {
+                try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                    try core.deleteAsset(sauceId: id, deleteLocalFiles: deleteFile)
+                }
+            }.value
+            if current?.sauceId == id {
+                send(.pause)
+                current = nil
+                cover = nil
+                lyrics = nil
+                palette = .fallback
+                audio?.clearNowPlaying()
+            }
+            queue.removeAll { $0 == id }
+            originalOrder.removeAll { $0 == id }
+            if editorRequest?.trackID == id { editorRequest = nil }
+            assets.removeAll { $0.sauceId == id }
+            await invalidateCover(id)
+            reloadLibrary()
+            showToast(deleteFile ? "File deleted" : "Removed from library")
+        } catch { message = error.localizedDescription }
+    }
+
+    private func invalidateCover(_ id: String) async {
+        await covers.invalidate(id)
+        await palettes.invalidate(id)
+    }
+
+    func editorData(for track: FfiSauceAsset) async throws -> EditorData {
+        guard let core else { throw FfiError.AssetMissing(sauceId: track.sauceId) }
+        let (metadata, words) = try await Task.detached(priority: .userInitiated) {
+            try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                let tags = try core.readTrackMetadata(audioPath: track.filePath)
+                let lyrics = try core.loadLyrics(audioPath: track.filePath)
+                return (tags, lyrics)
+            }
+        }.value
+        let image = await covers.image(for: track, pixels: 1100, core: core)
+        return EditorData(metadata: metadata, words: words, image: image)
+    }
+
+    func save(_ change: TrackChange, for track: FfiSauceAsset) async throws -> FfiSauceAsset {
+        let id = track.sauceId
+        guard let core, savingID == nil, !changingLibrary, !scanning, loadingID == nil else {
+            throw FfiError.InvalidInput(message: "Finish the current operation before saving.")
+        }
+        savingID = id
+        defer { savingID = nil }
+        let result = try await Task.detached(priority: .userInitiated) {
+            try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                guard let existing = try core.getAsset(sauceId: id), existing.version == track.version,
+                      existing.filePath == track.filePath, existing.blake3Hash == track.blake3Hash else {
+                    throw FfiError.InvalidInput(message: "This track changed. Reopen it before saving.")
+                }
+                let saved: FfiSauceAsset
+                switch change {
+                case .metadata(let patch):
+                    saved = try core.updateAssetMetadata(sauceId: id, patch: patch)
+                case .artwork(let data):
+                    saved = try core.updateAssetCoverArt(sauceId: id, imageBytes: data)
+                case .lyrics(let text, let sidecar):
+                    saved = try core.saveAssetLyrics(sauceId: id, rawText: text, writeSidecarLrc: sidecar)
+                }
+                return (saved, try? core.loadLyrics(audioPath: saved.filePath))
+            }
+        }.value
+        let saved = result.0
+        await invalidateCover(id)
+        if let index = assets.firstIndex(where: { $0.sauceId == id }) { assets[index] = saved }
+        if current?.sauceId == id {
+            current = saved
+            lyrics = result.1
+            publishPlayback()
+            await updateArtwork(for: saved, core: core)
+        }
+        reloadLibrary()
+        showToast("Saved  ·  v\(track.version) → v\(saved.version)")
+        Task {
+            do {
+                try await Task.detached(priority: .utility) {
+                    let status = core.syncStatus()
+                    if status.isRunning && status.syncEnabled {
+                        try FilesBookmarkManager.withLibraryAccess {
+                            try core.notifyLibraryChanged()
+                        }
+                    }
+                }.value
+            } catch {
+                sync.reportPushFailure(error)
+            }
+        }
+        return saved
+    }
+
+    func shiftLyrics(_ text: String, by seconds: Double) async -> String {
+        guard let core else { return text }
+        return await Task.detached(priority: .userInitiated) {
+            core.shiftLrcTimestamps(rawLrc: text, offsetSecs: seconds)
+        }.value
+    }
+
+    func fetchLyrics(title: String, artist: String, duration: Double) async throws -> [FfiLyricsCandidate] {
+        guard let core else { return [] }
+        return try await Task.detached(priority: .userInitiated) {
+            try core.fetchLyricsCandidates(title: title, artist: artist.isEmpty ? nil : artist,
+                                            durationSecs: duration > 0 ? duration : nil)
+        }.value
     }
 }

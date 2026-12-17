@@ -251,6 +251,78 @@ fn stem_metering_loop_and_rate_changes_are_allocation_free() {
 }
 
 #[test]
+fn kind_is_saved_with_metadata_and_survives_default_scans() {
+    let temp = tempdir().unwrap();
+    let host = core(&temp);
+    let path = wave(&temp.path().join("loop.wav"));
+    let song = host
+        .import_local_file(path.clone(), FfiAssetKind::Song)
+        .unwrap();
+    let saved = host
+        .update_asset_metadata(
+            song.sauce_id.clone(),
+            FfiMetadataPatch {
+                kind: Some(FfiAssetKind::Loop),
+                title: Some("Chorus".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.version, song.version + 1);
+    assert_eq!(saved.kind, FfiAssetKind::Loop);
+    assert_eq!(saved.title, "Chorus");
+    let scan = host
+        .scan_directory(temp.path().to_str().unwrap().into(), FfiAssetKind::Song)
+        .unwrap();
+    assert_eq!((scan.unchanged, scan.updated), (1, 0));
+    assert_eq!(
+        host.import_local_file(path, FfiAssetKind::Song).unwrap(),
+        saved
+    );
+}
+
+#[test]
+fn bidirectional_edit_keeps_synced_title_and_publishes_kind() {
+    let pc = tempdir().unwrap();
+    let mobile = tempdir().unwrap();
+    let paired = |dir| {
+        SauceCore::with_network(config(dir, FfiSyncRole::Bidirectional), Network::Loopback).unwrap()
+    };
+    let desktop = paired(&pc);
+    let phone = paired(&mobile);
+    let original = desktop
+        .import_local_file(wave(&pc.path().join("Demo.wav")), FfiAssetKind::Song)
+        .unwrap();
+    assert_eq!(original.title, "Demo");
+    desktop.start_sync().unwrap();
+    phone.start_sync().unwrap();
+    phone
+        .pair_with_ticket(desktop.create_pairing_ticket().unwrap())
+        .unwrap();
+    phone.sync_now().unwrap();
+    let edited = phone
+        .update_asset_metadata(
+            original.sauce_id.clone(),
+            FfiMetadataPatch {
+                kind: Some(FfiAssetKind::Beat),
+                artist: Some("Studio".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(edited.title, original.title);
+    phone.notify_library_changed().unwrap();
+    let copy = desktop.get_asset(original.sauce_id).unwrap().unwrap();
+    assert_eq!(copy.version, original.version + 1);
+    assert_eq!(copy.kind, FfiAssetKind::Beat);
+    assert_eq!(copy.artist, "Studio");
+    assert_eq!(copy.title, "Demo");
+    verify_hash(&copy);
+    phone.stop_sync().unwrap();
+    desktop.stop_sync().unwrap();
+}
+
+#[test]
 fn edits_persist_cover_synced_lyrics_hash_and_versions() {
     let temp = tempdir().unwrap();
     let host = core(&temp);

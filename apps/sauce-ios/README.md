@@ -1,6 +1,20 @@
 # sauce. for iPhone
 
-Proof-of-life build 0.1.0 targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+Version 0.1.0 (build 2) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+
+## Upgrading from build 1
+
+The iPhone now pairs as a bidirectional device. A PC that remembers the old receiver role will reject the new role. Pair once more with a fresh ticket. The Windows smoke sender below still sends in one direction. For edits to travel back to a computer, its sync node must also support receiving. Pair only with trusted devices since a bidirectional peer can receive the entire indexed library, including linked folders.
+
+The metadata patch now includes an optional asset kind. Regenerate the bindings and native library together with the existing build script. Both CI workflows run it automatically.
+
+## Try build 2 on an iPhone
+
+1. In **Library**, try a title, artist or album search and the kind filters. Hold a row to edit it or add it to a playlist. Use **Play All** to queue the playlist. Swiping a playlist row removes only its membership. **Remove from Library** keeps the file, so a future scan or sync can restore it. **Delete File** also removes the original and its associated sidecar and stems, including in linked folders.
+2. Play two tracks with different covers. Check the four edge colors, the artwork transition and Lock Screen controls. Open the gear in **Library** or **Sync** to change the theme or turn off the dynamic accent. Check that the choices survive a restart.
+3. Swipe up on the cover or tap **LYRICS**. Tap a timed line to seek. On a track without lyrics, choose **Add or Fetch Lyrics**. Use **DSP** for EQ, reverb, tempo, pitch and Vinyl Link.
+4. Try **Edit** on a test copy first. Selecting a photo or image saves the cover immediately. Metadata and lyrics each have a separate Save button. Check the version badge, cover, title and lyrics while playback continues. A linked provider must allow writes in the same folder as the track.
+5. **Fetch Lyrics** sends the search terms to the lyrics services. Recheck a shorter title, preview a match and choose **Use This Version**. Alternatively load a local LRC or text file. Nudge timing by 0.1 seconds and save. **Clear** empties only the draft. An existing LRC file takes playback priority over embedded lyrics. Leave sidecar writing on to refresh that file with timed text.
 
 ## Build and download
 

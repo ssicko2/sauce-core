@@ -35,10 +35,6 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>sauce. uses your local network to sync music and project saves directly from your PC.</string>
-    <key>UIUserInterfaceStyle</key>
-    <string>Dark</string>
-    <key>UIStatusBarStyle</key>
-    <string>UIStatusBarStyleLightContent</string>
     <key>UILaunchScreen</key>
     <dict>
         <key>UIColorName</key>

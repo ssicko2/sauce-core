@@ -122,7 +122,12 @@ fn refresh(asset: &mut SauceAsset) -> Result<(), FfiError> {
     let path = Path::new(&asset.file_path);
     let meta = sauce_tags::read_track_metadata(path)?;
     asset.blake3_hash = hash_file_blake3(path)?;
-    asset.title = meta.title;
+    // Synced files use <uuid>.<ext>. With no title tag the reader falls back
+    // to that stem, but the manifest can already carry a human-readable title.
+    if asset.source != AssetSource::Synced || meta.title != asset.sauce_id || asset.title.is_empty()
+    {
+        asset.title = meta.title;
+    }
     asset.artist = meta.artist;
     asset.album = meta.album;
     asset.bpm = meta.bpm.filter(|n| *n > 0).map(f64::from);
@@ -166,7 +171,10 @@ impl SauceCore {
         let mut asset = existing
             .clone()
             .unwrap_or_else(|| SauceAsset::new(&path, ""));
-        asset.kind = kind.into();
+        // A scanner's default classification only applies to new files.
+        if existing.is_none() {
+            asset.kind = kind.into();
+        }
         refresh(&mut asset)?;
         let db = self.database()?;
         if db.asset_by_path(&path)? != existing {
@@ -183,6 +191,7 @@ impl SauceCore {
     pub(crate) fn edit_asset(
         &self,
         id: &str,
+        kind: Option<FfiAssetKind>,
         write: impl FnOnce(&Path) -> sauce_tags::Result<()>,
     ) -> Result<FfiSauceAsset, FfiError> {
         // Sync publication uses this same lock. Keep the tag write, digest
@@ -192,6 +201,9 @@ impl SauceCore {
             let mut asset = require_asset(&db, id)?;
             write(Path::new(&asset.file_path))?;
             refresh(&mut asset)?;
+            if let Some(kind) = kind {
+                asset.kind = kind.into();
+            }
             db.upsert_asset(&asset)?
         };
         self.sync.changed(Some(id.to_owned()));

@@ -7,7 +7,13 @@ struct ContentView: View {
         ZStack {
             Ink.canvas.ignoresSafeArea()
             if store.ready {
-                TabView(selection: $store.tab) {
+                TabView(selection: Binding(get: { store.tab }, set: { tab in
+                    if tab == .edit, let track = store.current, store.editorRequest?.trackID != track.sauceId {
+                        store.openEditor(track)
+                    } else {
+                        store.tab = tab
+                    }
+                })) {
                     LibraryView()
                         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
                         .tabItem { Label("Library", systemImage: "square.stack.fill") }
@@ -15,6 +21,10 @@ struct ContentView: View {
                     PlayerView()
                         .tabItem { Label("Player", systemImage: "waveform") }
                         .tag(SauceTab.player)
+                    EditView()
+                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
+                        .tabItem { Label("Edit", systemImage: "square.and.pencil") }
+                        .tag(SauceTab.edit)
                     SyncView()
                         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
                         .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
@@ -34,6 +44,17 @@ struct ContentView: View {
             }
         }
         .foregroundStyle(Ink.primary)
+        .overlay(alignment: .top) {
+            if let text = store.toast {
+                Label(text, systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.bold()).padding(.horizontal, 18).padding(.vertical, 12)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
+                    .padding(.top, 8).transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: store.toast)
         .alert("sauce.", isPresented: Binding(get: { store.message != nil },
                                               set: { if !$0 { store.message = nil } })) {
             Button("OK") { store.message = nil }
@@ -42,6 +63,7 @@ struct ContentView: View {
 }
 
 private struct MiniPlayer: View {
+    @Environment(\.signature) private var signature
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var clock: PlaybackClock
 
@@ -74,7 +96,7 @@ private struct MiniPlayer: View {
             .overlay(alignment: .bottom) {
                 if let state = clock.snapshot {
                     GeometryReader { proxy in
-                        Ink.primary.frame(width: proxy.size.width * CGFloat(min(1, state.positionSecs / max(0.01, state.durationSecs))))
+                        signature.accent.frame(width: proxy.size.width * CGFloat(min(1, state.positionSecs / max(0.01, state.durationSecs))))
                     }
                     .frame(height: 2)
                     .padding(.horizontal, 14)

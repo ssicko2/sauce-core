@@ -1,4 +1,4 @@
-use crate::{FfiError, FfiLyricsMode, FfiSauceAsset, SauceCore};
+use crate::{FfiAssetKind, FfiError, FfiLyricsMode, FfiSauceAsset, SauceCore};
 use sauce_tags::{
     fetch::{LyricsCandidate, Provider},
     LyricsData, LyricsLine, LyricsMode, MetadataPatch, TrackMetadata,
@@ -52,6 +52,8 @@ impl From<TrackMetadata> for FfiTrackMetadata {
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record, Default)]
 pub struct FfiMetadataPatch {
+    /// Library classification, committed with the same revision as the tags.
+    pub kind: Option<FfiAssetKind>,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -145,7 +147,7 @@ impl SauceCore {
         sauce_id: String,
         patch: FfiMetadataPatch,
     ) -> Result<FfiSauceAsset, FfiError> {
-        self.edit_asset(&sauce_id, |path| {
+        self.edit_asset(&sauce_id, patch.kind, |path| {
             sauce_tags::write_track_metadata(path, patch.into())
         })
     }
@@ -159,7 +161,7 @@ impl SauceCore {
         sauce_id: String,
         image_bytes: Vec<u8>,
     ) -> Result<FfiSauceAsset, FfiError> {
-        self.edit_asset(&sauce_id, |path| {
+        self.edit_asset(&sauce_id, None, |path| {
             sauce_tags::write_cover_art(path, &image_bytes)
         })
     }
@@ -174,7 +176,7 @@ impl SauceCore {
         raw_text: String,
         write_sidecar_lrc: bool,
     ) -> Result<FfiSauceAsset, FfiError> {
-        self.edit_asset(&sauce_id, |path| {
+        self.edit_asset(&sauce_id, None, |path| {
             sauce_tags::save_lyrics(path, &raw_text, write_sidecar_lrc)
         })
     }

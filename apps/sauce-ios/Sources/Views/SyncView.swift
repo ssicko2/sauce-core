@@ -130,6 +130,8 @@ struct SyncView: View {
     private var pairingCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Pair with PC").font(.headline)
+            Text("Pair only with a trusted device. Two-way peers can receive your whole library and future edits. A send-only PC can only send tracks to this iPhone.")
+                .font(.footnote).foregroundStyle(Ink.secondary)
             SecureField("sauce-pair://…", text: $sync.ticket)
                 .font(.subheadline.monospaced())
                 .autocorrectionDisabled().textInputAutocapitalization(.never)

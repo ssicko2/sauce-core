@@ -4,15 +4,19 @@ import SwiftUI
 @MainActor
 struct SauceApp: App {
     @StateObject private var store = SauceAppStore()
+    @StateObject private var appearance = AppAppearanceSettings()
 
     var body: some Scene {
         WindowGroup {
+            let colors = appearance.dynamicCoverAccent ? store.palette.signature : CoverSignature.neutral
             ContentView()
+                .environmentObject(appearance)
+                .environment(\.signature, colors)
                 .environmentObject(store)
                 .environmentObject(store.clock)
                 .environmentObject(store.sync)
-                .preferredColorScheme(.dark)
-                .tint(Ink.primary)
+                .preferredColorScheme(appearance.themeMode.scheme)
+                .tint(colors.accent)
                 .task { await store.start() }
         }
     }

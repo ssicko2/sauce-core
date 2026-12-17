@@ -37,15 +37,43 @@ actor FilesBookmarkManager {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    static func withFileAccess<T>(_ path: String, _ body: () throws -> T) rethrows -> T {
+    static func withScopedAccess<T>(for path: String, _ work: () throws -> T) rethrows -> T {
         for data in bookmarks {
             var stale = false
             guard let url = try? resolve(data, stale: &stale) else { continue }
             let granted = url.startAccessingSecurityScopedResource()
             defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            if path.hasPrefix(canonical(url) + "/") { return try body() }
+            if granted && canonical(URL(fileURLWithPath: path)).hasPrefix(canonical(url) + "/") {
+                return try work()
+            }
         }
-        return try body()
+        return try work()
+    }
+
+    // A full outgoing manifest can read tracks in several linked folders.
+    // Release every grant when the synchronous QUIC operation returns.
+    static func withLibraryAccess<T>(_ work: () throws -> T) rethrows -> T {
+        let open = bookmarks.compactMap { data -> URL? in
+            var stale = false
+            guard let url = try? resolve(data, stale: &stale),
+                  url.startAccessingSecurityScopedResource() else { return nil }
+            return url
+        }
+        defer { for url in open { url.stopAccessingSecurityScopedResource() } }
+        return try work()
+    }
+
+    static func readSelection(_ url: URL) throws -> Data {
+        try scoped(url) {
+            var problem: NSError?
+            var contents: Result<Data, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &problem) { source in
+                contents = Result { try Data(contentsOf: source) }
+            }
+            if let problem { throw problem }
+            guard let contents else { throw CocoaError(.fileReadUnknown) }
+            return try contents.get()
+        }
     }
 
     func link(_ folder: URL) throws -> [String] {
