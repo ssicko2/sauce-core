@@ -785,7 +785,7 @@ extension SauceAppStore {
         return true
     }
 
-    func startStemSplitForCurrentTrack(experimentalCoreML: Bool = false) {
+    func startStemSplitForCurrentTrack(quality: StemSplitQuality = .fast) {
         guard let track = current, let core, canManageStems else { return }
         guard assets.first(where: { $0.sauceId == track.sauceId })?.blake3Hash == track.blake3Hash else {
             message = "Reload the updated track before splitting."
@@ -805,7 +805,7 @@ extension SauceAppStore {
         }
         let job = Task.detached(priority: .utility) {
             defer { sink.finish() }
-            return try await StemSplitterService.split(track, core: core, experimentalCoreML: experimentalCoreML,
+            return try await StemSplitterService.split(track, core: core, quality: quality,
                                                        preflight: preflight) { state in
                 sink.yield(state)
             }

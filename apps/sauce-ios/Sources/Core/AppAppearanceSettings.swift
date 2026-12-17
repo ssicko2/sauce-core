@@ -32,8 +32,8 @@ final class AppAppearanceSettings: ObservableObject {
     @Published var dynamicCoverAccent: Bool {
         didSet { defaults.set(dynamicCoverAccent, forKey: "dynamicCoverAccent") }
     }
-    @Published var experimentalCoreMLStems: Bool {
-        didSet { defaults.set(experimentalCoreMLStems, forKey: "experimentalCoreMLStems") }
+    @Published var stemSplitQuality: StemSplitQuality {
+        didSet { defaults.set(stemSplitQuality.rawValue, forKey: "stemSplitQuality") }
     }
 
     @Published var alwaysShowVinyl: Bool {
@@ -60,8 +60,8 @@ final class AppAppearanceSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        defaults.register(defaults: ["themeMode": "dark", "dynamicCoverAccent": true, "experimentalCoreMLStems": false])
-        experimentalCoreMLStems = defaults.bool(forKey: "experimentalCoreMLStems")
+        defaults.register(defaults: ["themeMode": "dark", "dynamicCoverAccent": true, "stemSplitQuality": "fast"])
+        stemSplitQuality = StemSplitQuality(rawValue: defaults.string(forKey: "stemSplitQuality") ?? "") ?? .fast
         themeMode = ThemeMode(rawValue: defaults.string(forKey: "themeMode") ?? "dark") ?? .dark
         dynamicCoverAccent = defaults.bool(forKey: "dynamicCoverAccent")
         alwaysShowVinyl = defaults.bool(forKey: "alwaysShowVinyl")

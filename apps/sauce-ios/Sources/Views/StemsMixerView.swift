@@ -51,7 +51,7 @@ struct StemsMixerView: View {
                             }.buttonStyle(StagePill(active: true))
                         } else {
                             Button {
-                                store.startStemSplitForCurrentTrack(experimentalCoreML: settings.experimentalCoreMLStems)
+                                store.startStemSplitForCurrentTrack(quality: settings.stemSplitQuality)
                             } label: {
                                 Label("SPLIT STEMS", systemImage: "waveform.badge.plus")
                             }

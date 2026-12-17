@@ -32,6 +32,9 @@ final class StemSplitLog {
     private static let file = StemSplitterService.cacheRoot.appendingPathComponent("last-split.log")
     private let handle: FileHandle
     private let timestamp = ISO8601DateFormatter()
+    private let started = ProcessInfo.processInfo.systemUptime
+    private var chunkSeconds: TimeInterval = 0
+    private var completedChunks = 0
 
     static var availableMB: Int { Int(os_proc_available_memory() / (1024 * 1024)) }
 
@@ -43,6 +46,23 @@ final class StemSplitLog {
     }
 
     deinit { try? handle.close() }
+
+    func chunkDone(_ step: String, startedAt: TimeInterval, availableMB: Int) throws {
+        let duration = ProcessInfo.processInfo.systemUptime - startedAt
+        completedChunks += 1
+        chunkSeconds += duration
+        try record("chunk_done \(step) secs=\(seconds(duration))", availableMB: availableMB)
+    }
+
+    func complete() throws {
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let average = chunkSeconds / Double(max(1, completedChunks))
+        try record("complete elapsedSecs=\(seconds(elapsed)) avgChunkSecs=\(seconds(average)) chunks=\(completedChunks)")
+    }
+
+    private func seconds(_ value: TimeInterval) -> String {
+        String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
 
     func record(_ event: String, availableMB: Int = StemSplitLog.availableMB) throws {
         let detail = event.components(separatedBy: .newlines).joined(separator: " ")
@@ -151,14 +171,14 @@ enum StemSplitterService {
         }
     }
 
-    static func split(_ track: FfiSauceAsset, core: SauceCore, experimentalCoreML: Bool,
+    static func split(_ track: FfiSauceAsset, core: SauceCore, quality: StemSplitQuality,
                       preflight: StemPreflight, progress: @escaping StemProgress) async throws -> FfiStemPaths {
         let log = try StemSplitLog()
-        try log.record("start")
+        try log.record("start quality=\(quality.rawValue)")
         do {
-            let paths = try await separate(track, core: core, experimentalCoreML: experimentalCoreML,
+            let paths = try await separate(track, core: core, quality: quality,
                                            log: log, preflight: preflight, progress: progress)
-            try log.record("complete")
+            try log.complete()
             return paths
         } catch {
             let reason = Task.isCancelled ? "cancelled" : error.localizedDescription
@@ -167,7 +187,7 @@ enum StemSplitterService {
         }
     }
 
-    private static func separate(_ track: FfiSauceAsset, core: SauceCore, experimentalCoreML: Bool,
+    private static func separate(_ track: FfiSauceAsset, core: SauceCore, quality: StemSplitQuality,
                                  log: StemSplitLog, preflight: StemPreflight,
                                  progress: @escaping StemProgress) async throws -> FfiStemPaths {
         guard let cache = MixFiles.cacheFolder(for: track) else { throw StemFailure("Reindex this track before splitting.") }
@@ -197,7 +217,7 @@ enum StemSplitterService {
             try log.record("decode_done frames=\(info.totalFrames)")
             try Task.checkCancellation()
             try await StemSeparation.run(source: wav, info: info, model: model, folder: staging,
-                                         experimentalCoreML: experimentalCoreML, log: log,
+                                         quality: quality, log: log,
                                          preflight: preflight, progress: progress)
         }
         try Task.checkCancellation()
@@ -209,7 +229,8 @@ enum StemSplitterService {
         let metadata: [String: Any] = [
             "trackHash": track.blake3Hash, "model": model.lastPathComponent, "sha256": digest,
             "sampleRate": info.sampleRate, "channels": info.channels, "totalFrames": info.totalFrames,
-            "durationSecs": info.durationSecs, "stems": StemSeparation.names
+            "durationSecs": info.durationSecs, "stems": StemSeparation.names,
+            "quality": quality.rawValue, "overlapFrames": quality.overlap
         ]
         let data = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
         try data.write(to: staging.appendingPathComponent("meta.json"), options: .atomic)

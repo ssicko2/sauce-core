@@ -1,6 +1,6 @@
 # sauce. for iPhone
 
-Version 0.1.0 (build 6) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+Version 0.1.0 (build 7) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
 
 ## Mix Mode Studio
 
@@ -15,9 +15,15 @@ Version 0.1.0 (build 6) targets an arm64 iPhone running iOS 17 or later. The [iO
 
 The first split downloads [HTDemucs FP16 weights](https://huggingface.co/StemSplitio/htdemucs-onnx) once (166 MB) and verifies SHA-256 before installation. Audio stays on the phone. Keep the app in the foreground during the split. The phone stays awake while the job runs. **Cancel** stops a download immediately or finishes the current decode or inference step before discarding temporary files.
 
-**Low-Memory CPU** is the default. The splitter clears artwork caches before starting ONNX Runtime. Below 900 MB of available process memory it uses one thread instead of two. Below 700 MB it temporarily pauses playback. When headroom is low it may reload the CPU session between chunks. This takes longer and preserves the completed audio. **Settings → AI Stem Splitter → CoreML Acceleration (Experimental)** opts into CoreML. A recoverable CoreML error retries on CPU. If iOS terminates the app, it cannot retry automatically.
+In **Settings → AI Stem Splitter → Split Quality**, choose **Fast (10%)** for a 0.78-second crossfade or **Studio (25%)** for the desktop 1.95-second crossfade. Fast is the default. It processes a three-minute track in 26 windows versus 31 for Studio. Changing the setting affects new splits. Existing cached stems remain available.
+
+The splitter always runs on CPU and ignores the former CoreML setting. At session start it clears artwork caches, checks available process memory and selects up to five threads at 2,000 MB or more, up to three at 1,100–1,999 MB and one or two below that. The first two profiles use extended graph optimization and weight prepacking. The tight-memory profile uses basic optimization with prepacking off. Constant folding stays disabled in every profile.
+
+The splitter asks ONNX Runtime to release unused CPU memory after the first window of each session. Below 700 MB it temporarily pauses playback. When memory is tight, it can reload the session between chunks without losing completed audio.
 
 After an unexpected exit, open **Settings → AI Stem Splitter → Last Split Diagnostics** and tap **Copy Log** before starting another split. Each run replaces the previous log. Each timestamped line includes the app’s available memory in MB. An unmatched start marker identifies the last operation in progress. The log alone cannot confirm why iOS terminated the app.
+
+The log records the selected thread count, prepacking, optimization level and overlap in frames. The final line reports total wall time including setup and saving, and average time per window including audio reads, inference and PCM writes. For a reproducible Windows CPU comparison, see the [benchmark script](../../scripts/benchmark-stems.py). It times inference alone, checks the model digest and compares every output sample to the build 6 baseline. Pass `--compare` to test only the baseline and the five-thread build 7 profile.
 
 Allow about 64 MB of free space per minute of audio during splitting, plus storage for the model. The finished four stereo WAVs occupy about 42 MB per minute. Splits and imported copies live in `Library/Application Support/Stems/<audio BLAKE3 hash>/`. Loading a matching track in Mix Mode attaches its stems automatically. For Listening Mode enable **Auto-load cached stems** or tap **Load Cached Stems** in the mixer.
 

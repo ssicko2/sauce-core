@@ -79,14 +79,15 @@ struct AppearanceView: View {
             }
             if store.splitTrackPath != nil { StemProgressCard() }
             VStack(alignment: .leading, spacing: 6) {
-                Toggle("CoreML Acceleration (Experimental)", isOn: $settings.experimentalCoreMLStems)
-                    .disabled(store.splitTrackPath != nil)
-                Text("May exceed iOS memory limits on large stem models.")
-                    .font(.footnote).foregroundStyle(Ink.secondary)
-                if !settings.experimentalCoreMLStems {
-                    Label("Low-Memory CPU", systemImage: "cpu")
-                        .font(.caption.weight(.medium)).foregroundStyle(Ink.secondary)
+                Text("Split Quality").font(.subheadline.bold())
+                Picker("Split Quality", selection: $settings.stemSplitQuality) {
+                    Text("Fast (10%)").tag(StemSplitQuality.fast)
+                    Text("Studio (25%)").tag(StemSplitQuality.studio)
                 }
+                .pickerStyle(.segmented)
+                .disabled(store.splitTrackPath != nil)
+                Text("Fast reduces split time ~15–20% with smooth 0.78s crossfades.")
+                    .font(.footnote).foregroundStyle(Ink.secondary)
             }
             Divider()
             VStack(alignment: .leading, spacing: 6) {
