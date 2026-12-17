@@ -1,0 +1,51 @@
+workflows:
+  ios-unsigned-ipa:
+    name: sauce. iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/target
+    scripts:
+      - name: Install Rust iOS target & XcodeGen
+        script: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
+          brew install xcodegen
+      - name: Build Rust XCFramework & Swift bindings
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          chmod +x scripts/build-ios-xcframework.sh
+          bash scripts/build-ios-xcframework.sh
+      - name: Generate Xcode project & build unsigned IPA
+        script: |
+          set -euo pipefail
+          cd apps/sauce-ios
+          xcodegen generate
+          PROJ=$(ls -d *.xcodeproj | head -n 1)
+          SCHEME=$(basename "$PROJ" .xcodeproj)
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+          rm -rf Payload "$CM_BUILD_DIR/Sauce-iOS-unsigned.ipa"
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r "$CM_BUILD_DIR/Sauce-iOS-unsigned.ipa" Payload
+    artifacts:
+      - Sauce-iOS-unsigned.ipa
