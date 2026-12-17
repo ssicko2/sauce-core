@@ -1,0 +1,89 @@
+import SwiftUI
+
+struct ContentView: View {
+    @EnvironmentObject private var store: SauceAppStore
+
+    var body: some View {
+        ZStack {
+            Ink.canvas.ignoresSafeArea()
+            if store.ready {
+                TabView(selection: $store.tab) {
+                    LibraryView()
+                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
+                        .tabItem { Label("Library", systemImage: "square.stack.fill") }
+                        .tag(SauceTab.library)
+                    PlayerView()
+                        .tabItem { Label("Player", systemImage: "waveform") }
+                        .tag(SauceTab.player)
+                    SyncView()
+                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
+                        .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+                        .tag(SauceTab.sync)
+                }
+            } else if let problem = store.startupError {
+                VStack(spacing: 16) {
+                    Text("Couldn’t open sauce.").font(.title2.bold())
+                    Text(problem).foregroundStyle(Ink.secondary)
+                    Button("Try again") { Task { await store.start() } }
+                        .buttonStyle(ActionStyle(light: true))
+                }
+                .padding(28)
+            } else {
+                Text("sauce.").font(.system(size: 54, weight: .black, design: .rounded).italic())
+                    .tracking(-2)
+            }
+        }
+        .foregroundStyle(Ink.primary)
+        .alert("sauce.", isPresented: Binding(get: { store.message != nil },
+                                              set: { if !$0 { store.message = nil } })) {
+            Button("OK") { store.message = nil }
+        } message: { Text(store.message ?? "") }
+    }
+}
+
+private struct MiniPlayer: View {
+    @EnvironmentObject private var store: SauceAppStore
+    @EnvironmentObject private var clock: PlaybackClock
+
+    var body: some View {
+        if let track = store.current {
+            HStack(spacing: 6) {
+                Button { store.tab = .player } label: {
+                    HStack(spacing: 12) {
+                        Artwork(image: store.cover, radius: 8).frame(width: 44, height: 44)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(track.displayTitle).font(.subheadline.bold())
+                            Text(track.displayArtist).font(.caption).foregroundStyle(Ink.secondary)
+                        }.lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                Button { store.send(.toggle) } label: {
+                    Image(systemName: store.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(store.playing ? "Pause" : "Play")
+                Button { store.send(.next) } label: {
+                    Image(systemName: "forward.fill").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Next track")
+            }
+            .buttonStyle(.plain)
+            .padding(10)
+            .background(.ultraThinMaterial)
+            .overlay(alignment: .bottom) {
+                if let state = clock.snapshot {
+                    GeometryReader { proxy in
+                        Ink.primary.frame(width: proxy.size.width * CGFloat(min(1, state.positionSecs / max(0.01, state.durationSecs))))
+                    }
+                    .frame(height: 2)
+                    .padding(.horizontal, 14)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Ink.canvas.opacity(0.94))
+        }
+    }
+}

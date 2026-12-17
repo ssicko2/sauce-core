@@ -1,0 +1,75 @@
+# sauce. for iPhone
+
+Proof-of-life build 0.1.0 targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+
+## Build and download
+
+1. Create an empty GitHub repository with Actions enabled. Keep the workspace root, including `Cargo.lock`, `crates/`, `apps/`, `scripts/` and `.github/`, at the top level. For a fresh folder in PowerShell, replace the example repository URL below. Skip `git init` and `git remote add` if the checkout is already configured.
+
+   ```powershell
+   Set-Location 'C:\Users\lambo\Desktop\SAUCE-CORE'
+   git init -b main
+   git remote add origin https://github.com/YOUR-ACCOUNT/SAUCE-CORE.git
+   git add .gitattributes .gitignore .github apps Cargo.toml Cargo.lock crates scripts tests README.md
+   git update-index --chmod=+x scripts/build-ios-xcframework.sh
+   git status --short
+   git commit -m "Build the sauce. iPhone proof of life"
+   git push -u origin main
+   ```
+
+   Review the staged list before committing. Keep private recordings, tickets, databases and keys out of Git. The script runs under Bash in CI and `.gitattributes` keeps its line endings LF.
+
+2. Open **Actions → iOS unsigned IPA** on GitHub and select the run for your commit. For a rebuild, choose **Run workflow → main → Run workflow**. The first run builds both the host Rust tools and the iPhone library. Subsequent runs use the Rust cache.
+3. On the successful run’s **Summary**, scroll to **Artifacts** and click **Sauce-iOS-unsigned**. Extract the downloaded ZIP once. Keep the inner **Sauce-iOS-unsigned.ipa** intact. The bundle inside is `Payload/SauceApp.app`. See [GitHub’s artifact download guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+
+## Sign and install
+
+Use one of these routes. For on-device signing, save the extracted IPA to the iPhone’s Files app. Complete the selected tool's initial setup first. On iOS 17+, enable **Settings → Privacy & Security → Developer Mode** if prompted and confirm after restart. If iOS asks you to trust a developer, use **Settings → General → VPN & Device Management** and verify your own signing identity.
+
+- **[SideStore](https://docs.sidestore.io/docs/installation/install)** — Complete pairing and sign in to SideStore. Connect to Wi-Fi, enable LocalDevVPN, open **SideStore → My Apps → +**, select the IPA in Files and wait for installation. Disconnect the VPN after installation to test local network access normally.
+- **[AltStore Classic](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows)** — Run AltServer on a trusted computer. Connect the phone over USB or use the same Wi-Fi with Wi-Fi sync configured. Open **AltStore Classic → My Apps → +**, select the IPA and sign in if prompted. Leave AltServer running until installation finishes.
+- **[Sideloadly](https://sideloadly.io/)** — Leave the IPA on the computer. Connect and trust the iPhone over USB. Open Sideloadly, choose the phone, drag in the IPA, enter your Apple account, select Apple ID signing and click **Start**. Finish authentication, then wait for the install to complete.
+
+Open **sauce.** on the phone. Refresh before the certificate expires. Free-account installs typically need refreshing within seven days. Use the same signer and app identity for upgrades so iOS can preserve the database and Keychain access. The build identifier is `com.sauceproject.sauce`. Signing tools may adjust it.
+
+## Send the first song from Windows
+
+1. Create a dedicated test folder and put a short MP3, M4A, WAV, FLAC, AIFF or Ogg Vorbis file directly inside. For timed lyrics, add a matching UTF-8 sidecar such as `Demo.wav` and `Demo.lrc`. The smoke sender watches the top level of the selected directory. This example creates the directory if needed.
+
+   ```powershell
+   Set-Location 'C:\Users\lambo\Desktop\SAUCE-CORE'
+   New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\Music\SauceSend" | Out-Null
+   cargo run -p sauce-sync --example sync_smoke -- sender --db .\target\iphone-sender.db --dir "$env:USERPROFILE\Music\SauceSend"
+   ```
+
+2. Keep the terminal running. Allow the sender through Windows Firewall on your trusted private network. For the first transfer, use the same Wi-Fi on both devices. Omit `--loopback` because it restricts the sender to its own PC. The sender database and its adjacent `.sauce-key` file preserve pairing. A `cargo clean` will delete them under `target/`, so choose a persistent path outside that directory for long-term use.
+3. Copy the entire `sauce-pair://…` ticket privately to the iPhone clipboard. It is a single-use secret valid for ten minutes while the sender runs. Restart the sender with the same command if you need a new ticket.
+4. Open **Sync → Paste from Clipboard → Pair & Sync**. Allow clipboard and local network access when requested. The app enables sync, starts the receiver, pairs and pulls the manifest. Watch **Sync Activity** and open **Library** when the transfer finishes. Subsequent launches start enabled paired receivers automatically.
+5. Tap the track and open **Player**. Test playback, scrubbing, DSP, speed, pitch, lyrics and Lock Screen controls. Save changed audio under the same name on the PC. The sender checks every two seconds. Look for an increased version and a single library row on the phone. The current decoded track can keep playing until you choose **Play updated track**. **Sync Now** requests a fresh comparison. Swipe a paired device to remove it.
+
+If no peers connect, confirm both devices are online, **Sync Enabled** is on and iOS allows local network access. Keep the app in the foreground for the first sync. Background audio is enabled, and iOS can suspend networking when the app is inactive.
+
+## Local library
+
+- **Import Files** copies external selections into `Documents/Imports`. Files already inside the app are indexed in place. **Link Folder** saves a security-scoped bookmark and scans the folder in place. If a provider revokes access, link it again. Make remote files available offline before playing them. [Apple documents folder access and bookmarks here](https://developer.apple.com/documentation/uikit/providing-access-to-directories).
+- **Refresh** repeats the launch scan for **Files → On My iPhone → sauce.** and linked folders. The receiver manages `Documents/Synced` itself. The scanner skips that subtree to preserve incoming UUIDs, kinds, titles and versions. Synced filenames are stable UUIDs. The database lives in Application Support.
+- The player reads a Rust snapshot about 18 times per second while playing. Only the two-channel buffer conversion and the C render call run on the audio thread. The UI polls sync events every half second while running. The original source clock drives the scrubber and LRC highlight.
+
+## Reproduce the build on a Mac
+
+Use a current Xcode with the iPhoneOS SDK, a Swift 5.9+ compiler in Swift 5 language mode, Rust stable and XcodeGen. From the repository root, run
+
+```bash
+rustup target add aarch64-apple-ios
+brew install xcodegen
+bash scripts/build-ios-xcframework.sh
+cd apps/sauce-ios
+xcodegen generate
+xcodebuild -project SauceApp.xcodeproj -scheme SauceApp -configuration Release \
+  -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
+```
+
+The [build script](../../scripts/build-ios-xcframework.sh) regenerates bindings from the macOS dylib, builds the device static library, packages both header modules and type-checks all Swift sources with the iPhoneOS SDK. The [XcodeGen spec](project.yml) links the static XCFramework without embedding it. The device-only slice has no simulator architecture. Keep generated files out of version control and regenerate before opening the project after any Rust API change.
+
+If the first run fails, check the first failed step. A Swift module import error calls for checking `Generated/SauceCoreFFI.xcframework/ios-arm64/Headers/module.modulemap` for both `sauce_ffiFFI` and `sauce_audio_rt`. Link errors for `nw_*` or `res_9_*` point to the Network framework or libresolv. The Rust database already bundles SQLite. For an audio smoke test, check stereo playback, route changes between speaker and headphones, pause on disconnect, interruptions, remote scrubbing and resuming after locking the phone.

@@ -1,0 +1,13 @@
+target/
+*.db
+*.db-*
+*.part
+*.bak
+*.sauce-key
+apps/sauce-ios/Generated/
+apps/sauce-ios/Sources/Generated/
+apps/sauce-ios/SauceApp.xcodeproj/
+apps/sauce-ios/build/
+apps/sauce-ios/*.ipa
+*.xcuserstate
+.DS_Store

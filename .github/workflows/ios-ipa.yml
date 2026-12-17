@@ -1,0 +1,54 @@
+name: iOS unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          swift --version
+          brew install xcodegen
+      - name: Build Rust XCFramework and check Swift sources
+        run: bash scripts/build-ios-xcframework.sh
+      - name: Generate the Xcode project
+        working-directory: apps/sauce-ios
+        run: xcodegen generate
+      - name: Build for iPhone
+        working-directory: apps/sauce-ios
+        run: |
+          xcodebuild -project SauceApp.xcodeproj -scheme SauceApp \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
+      - name: Package and verify unsigned IPA
+        working-directory: apps/sauce-ios/build
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          ditto Build/Products/Release-iphoneos/SauceApp.app Payload/SauceApp.app
+          test -x Payload/SauceApp.app/SauceApp
+          plutil -lint Payload/SauceApp.app/Info.plist
+          xcrun lipo Payload/SauceApp.app/SauceApp -verify_arch arm64
+          /usr/bin/zip -qry Sauce-iOS-unsigned.ipa Payload
+          unzip -tq Sauce-iOS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sauce-iOS-unsigned
+          path: apps/sauce-ios/build/Sauce-iOS-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0

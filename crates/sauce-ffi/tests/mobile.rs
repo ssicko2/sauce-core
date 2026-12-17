@@ -1,0 +1,509 @@
+use sauce_db::hash_file_blake3;
+use sauce_ffi::*;
+use sauce_sync::Network;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    fs,
+    io::Cursor,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::{tempdir, TempDir};
+
+// Count only on the pull thread. Tokio, the test harness and concurrent tests
+// may allocate independently.
+thread_local! {
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+struct CountingAllocator;
+fn record() {
+    let _ = ALLOCATIONS.try_with(|n| {
+        if let Some(count) = n.get() {
+            n.set(Some(count + 1));
+        }
+    });
+}
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record();
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn pull(handle: u64, out: &mut [f32], rate: u32) -> u32 {
+    ALLOCATIONS.set(Some(0));
+    let rendered =
+        unsafe { sauce_rt_render_interleaved(handle, out.as_mut_ptr(), out.len() / 2, rate) };
+    let _ = sauce_rt_is_playing(handle);
+    assert_eq!(
+        ALLOCATIONS.replace(None),
+        Some(0),
+        "heap access during render at {rate} Hz"
+    );
+    rendered
+}
+
+fn config(temp: &TempDir, role: FfiSyncRole) -> FfiCoreConfig {
+    FfiCoreConfig {
+        db_path: temp.path().join("library.db").to_str().unwrap().into(),
+        sync_dir: temp.path().join("received").to_str().unwrap().into(),
+        device_name: format!("Test {role:?}"),
+        sync_role: role,
+        identity_encryption_key: vec![role as u8 + 1; 32],
+    }
+}
+fn core(temp: &TempDir) -> Arc<SauceCore> {
+    SauceCore::new(config(temp, FfiSyncRole::Bidirectional)).unwrap()
+}
+fn wave(path: &Path) -> String {
+    let mut wav = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 44100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..44100 {
+        let v = ((i as f32 * std::f32::consts::TAU * 220. / 44100.).sin() * 12000.) as i16;
+        wav.write_sample(v).unwrap();
+        wav.write_sample(v / 2).unwrap();
+    }
+    wav.finalize().unwrap();
+    path.to_str().unwrap().into()
+}
+fn verify_hash(asset: &FfiSauceAsset) {
+    assert_eq!(
+        asset.blake3_hash,
+        hash_file_blake3(&asset.file_path).unwrap()
+    );
+    assert_eq!(
+        asset.lrc_blake3,
+        asset
+            .lrc_path
+            .as_ref()
+            .map(|p| hash_file_blake3(p).unwrap())
+    );
+}
+
+#[test]
+fn playback_routes_seek_silence_and_bounce() {
+    let temp = tempdir().unwrap();
+    let core = core(&temp);
+    let handle = core.render_handle();
+    let mut pcm = [1.; 960];
+    assert_eq!(pull(handle, &mut pcm, 44100), 0);
+    assert_eq!(pcm, [0.; 960]);
+    let path = wave(&temp.path().join("audio.wav"));
+    let asset = core
+        .import_local_file(path.clone(), FfiAssetKind::Beat)
+        .unwrap();
+    verify_hash(&asset);
+    let snapshot = core.load_track(asset.file_path.clone(), None).unwrap();
+    assert!(!snapshot.is_playing);
+    assert!((snapshot.duration_secs - 1.).abs() < 1e-6);
+    core.play();
+    assert_eq!(sauce_rt_is_playing(handle), 1);
+    assert_eq!(pull(handle, &mut pcm[..882], 44100), 441);
+    assert!(pcm.iter().all(|v| v.is_finite()));
+    assert!(pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|[l, r]| l.abs() > 0.3 && r.abs() > 0.15 && l != r));
+    let previous = pcm[880];
+    assert_eq!(pull(handle, &mut pcm, 48000), 480);
+    assert!((pcm[0] - previous).abs() < 0.00001);
+    let state = core.get_playback_snapshot();
+    assert!((state.position_secs - 0.020).abs() < 1e-8);
+    assert!(state.master_peak_l > state.master_peak_r && state.master_peak_r > 0.);
+    core.pause();
+    assert_eq!(pull(handle, &mut pcm, 48000), 0);
+    assert_eq!(pcm, [0.; 960]);
+    assert_eq!(sauce_rt_is_playing(handle), 0);
+    assert!(core.seek(f64::NAN).is_err());
+    core.seek(0.5).unwrap();
+    core.set_volume(0.75);
+    core.set_dsp_params(FfiDspParams {
+        gain_db: 2.,
+        comp_amount: 0.75,
+        reverb_mix: 0.2,
+        delay_mix: 0.3,
+        ..Default::default()
+    });
+    core.set_time_pitch_params(FfiTimePitchParams {
+        pitch_semitones: 2.,
+        tempo: 0.5,
+        vinyl_link: false,
+    });
+    core.play();
+    for _ in 0..36 {
+        assert_eq!(pull(handle, &mut pcm, 48000), 480);
+        assert!(pcm.iter().all(|v| v.is_finite()));
+    }
+    let snapshot = core.get_playback_snapshot();
+    assert!((snapshot.position_secs - 0.68).abs() < 1e-6);
+    assert_eq!(snapshot.volume, 0.75);
+    assert_eq!(snapshot.dsp.gain_db, 2.);
+    assert_eq!(snapshot.time_pitch.tempo, 0.5);
+    assert!(snapshot.comp_gr_db.is_finite());
+    core.reset_dsp();
+    assert_eq!(core.get_playback_snapshot().dsp, FfiDspParams::default());
+    let peaks = core.extract_waveform(path.clone(), 150).unwrap();
+    assert_eq!(peaks.len(), 150);
+    assert!(peaks.iter().any(|&v| v > 0.9));
+    let output = temp.path().join("bounce.wav").to_str().unwrap().to_string();
+    let result = core
+        .export_mix(FfiExportRequest {
+            audio_path: path,
+            output_path: output.clone(),
+            dsp: snapshot.dsp,
+            region: FfiRegionParams {
+                trim_start_secs: 0.2,
+                trim_end_secs: 0.4,
+                ..Default::default()
+            },
+            time_pitch: snapshot.time_pitch,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(result, output);
+    let mut bounce = hound::WavReader::open(result).unwrap();
+    assert_eq!(bounce.duration(), 17640);
+    assert!(bounce.samples::<i32>().any(|s| s.unwrap() != 0));
+    drop(core);
+    assert_eq!(sauce_rt_is_playing(handle), 0);
+    pcm.fill(1.);
+    assert_eq!(pull(handle, &mut pcm, 48000), 0);
+    assert_eq!(pcm, [0.; 960]);
+}
+
+#[test]
+fn stem_metering_loop_and_rate_changes_are_allocation_free() {
+    let temp = tempdir().unwrap();
+    let core = core(&temp);
+    let path = wave(&temp.path().join("stems.wav"));
+    let paths = FfiStemPaths {
+        vocals: path.clone(),
+        drums: path.clone(),
+        bass: path.clone(),
+        other: path.clone(),
+    };
+    core.load_track(path, Some(paths)).unwrap();
+    let mut mix = FfiStemMixParams {
+        active: true,
+        ..Default::default()
+    };
+    mix.drums.solo = true;
+    mix.drums.gain = 0.5;
+    core.set_stem_mix_params(mix).unwrap();
+    core.set_region_params(FfiRegionParams {
+        loop_enabled: true,
+        loop_start_secs: 0.1,
+        loop_end_secs: 0.15,
+        ..Default::default()
+    })
+    .unwrap();
+    core.play();
+    let mut pcm = [0.; 1024];
+    let handle = core.render_handle();
+    assert_eq!(pull(handle, &mut pcm, 44100), 512);
+    let state = core.get_playback_snapshot();
+    assert!(state.stem_peaks[1] > 0.17 && state.stem_peaks[1] < 0.19);
+    for i in [0, 2, 3] {
+        assert_eq!(state.stem_peaks[i], 0.);
+    }
+    core.set_time_pitch_params(FfiTimePitchParams {
+        tempo: 2.,
+        pitch_semitones: -12.,
+        vinyl_link: false,
+    });
+    for rate in [8000, 96000, 48000, 384000, 44100, 8000, 48000] {
+        assert_eq!(pull(handle, &mut pcm, rate), 512);
+        assert!(pcm.iter().all(|v| v.is_finite()));
+        assert!((0.1..0.15).contains(&core.get_playback_snapshot().position_secs));
+    }
+    assert_eq!(pull(handle, &mut pcm, 0), 0);
+    assert_eq!(pcm, [0.; 1024]);
+    assert_eq!(
+        unsafe { sauce_rt_render_interleaved(handle, std::ptr::null_mut(), 512, 44100) },
+        0
+    );
+}
+
+#[test]
+fn edits_persist_cover_synced_lyrics_hash_and_versions() {
+    let temp = tempdir().unwrap();
+    let host = core(&temp);
+    let path = wave(&temp.path().join("studio.wav"));
+    let original = host
+        .import_local_file(path.clone(), FfiAssetKind::Song)
+        .unwrap();
+    let id = original.sauce_id.clone();
+    assert_eq!(original.version, 1);
+    assert!(host.read_cover_art(path.clone()).unwrap().is_none());
+    let tagged = host
+        .update_asset_metadata(
+            id.clone(),
+            FfiMetadataPatch {
+                title: Some("Snapshot".into()),
+                artist: Some("Band".into()),
+                album: Some("Tape".into()),
+                bpm: Some(125),
+                musical_key: Some("Am".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((tagged.version, &*tagged.title), (2, "Snapshot"));
+    assert_ne!(tagged.blake3_hash, original.blake3_hash);
+    verify_hash(&tagged);
+    let image = image::RgbImage::from_pixel(100, 54, image::Rgb([124, 34, 170]));
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let art = host
+        .update_asset_cover_art(id.clone(), png.into_inner())
+        .unwrap();
+    assert_eq!(art.version, 3);
+    assert!(art.has_cover);
+    assert_ne!(art.blake3_hash, tagged.blake3_hash);
+    verify_hash(&art);
+    let timed = "[00:00.10]First\n[00:00.50]Second";
+    let shifted = host.shift_lrc_timestamps(timed.into(), 0.1);
+    assert_eq!(shifted, "[00:00.20]First\n[00:00.60]Second");
+    let lyrics = host
+        .save_asset_lyrics(id.clone(), shifted.clone(), true)
+        .unwrap();
+    assert_eq!(lyrics.version, 4);
+    assert_ne!(lyrics.blake3_hash, art.blake3_hash);
+    verify_hash(&lyrics);
+    assert_eq!(
+        fs::read_to_string(lyrics.lrc_path.as_ref().unwrap()).unwrap(),
+        shifted
+    );
+    assert_eq!(lyrics.lyrics_mode, FfiLyricsMode::Synced);
+    drop(host);
+    let host = core(&temp);
+    assert_eq!(host.get_asset(id).unwrap().unwrap(), lyrics);
+    let meta = host.read_track_metadata(path.clone()).unwrap();
+    assert_eq!(meta.title, "Snapshot");
+    assert_eq!(meta.artist, "Band");
+    assert_eq!(meta.bpm, Some(125));
+    assert_eq!(meta.musical_key, "Am");
+    let cover = host.read_cover_art(path.clone()).unwrap().unwrap();
+    let img = image::load_from_memory(&cover).unwrap();
+    assert_eq!(img.width(), img.height());
+    assert_eq!(
+        host.load_lyrics(path.clone()).unwrap().lines[1].time_secs,
+        Some(0.6)
+    );
+    fs::remove_file(lyrics.lrc_path.unwrap()).unwrap();
+    assert_eq!(host.load_lyrics(path).unwrap().lines[0].text, "First");
+}
+
+#[test]
+fn scans_are_idempotent_and_playlists_keep_order() {
+    let temp = tempdir().unwrap();
+    let core = core(&temp);
+    let music = temp.path().join("music");
+    let nested = music.join("more");
+    fs::create_dir_all(&nested).unwrap();
+    let first = wave(&music.join("intro.wav"));
+    let second = wave(&nested.join("outro.WAV"));
+    fs::write(nested.join("skip.txt"), "skip").unwrap();
+    let scan = || {
+        core.scan_directory(music.to_str().unwrap().into(), FfiAssetKind::Beat)
+            .unwrap()
+    };
+    let summary = scan();
+    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+    assert_eq!(summary.imported, 2);
+    assert_eq!(scan().unchanged, 2);
+    fs::write(music.join("intro.lrc"), "[00:00.01]Hi").unwrap();
+    assert_eq!(scan().updated, 1);
+    fs::write(music.join("intro.lrc"), "[00:00.02]New").unwrap();
+    assert_eq!(scan().updated, 1);
+    assert!(core
+        .list_assets(Some(FfiAssetKind::Song), None)
+        .unwrap()
+        .is_empty());
+    let a = core
+        .list_assets(Some(FfiAssetKind::Beat), Some("INTRO".into()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(a.version, 3);
+    assert_eq!(
+        Path::new(&a.file_path),
+        Path::new(&first).canonicalize().unwrap()
+    );
+    let b = core
+        .import_local_file(second.clone(), FfiAssetKind::Beat)
+        .unwrap();
+    assert_eq!(b.version, 1);
+    let list = core.create_playlist("My list".into()).unwrap();
+    let id = list.playlist_id;
+    for song in [&b, &a, &b] {
+        core.add_asset_to_playlist(id.clone(), song.sauce_id.clone())
+            .unwrap();
+    }
+    assert_eq!(
+        core.list_playlist_assets(id.clone()).unwrap(),
+        [b.clone(), a.clone()]
+    );
+    assert_eq!(core.list_playlists().unwrap()[0].version, 3);
+    core.remove_asset_from_playlist(id.clone(), b.sauce_id.clone())
+        .unwrap();
+    assert_eq!(
+        core.list_playlist_assets(id.clone()).unwrap(),
+        std::slice::from_ref(&a)
+    );
+    core.delete_asset(a.sauce_id, true).unwrap();
+    assert!(!Path::new(&first).exists() && !music.join("intro.lrc").exists());
+    assert!(core.list_playlist_assets(id.clone()).unwrap().is_empty());
+    core.delete_asset(b.sauce_id, false).unwrap();
+    assert!(Path::new(&second).exists());
+    core.delete_playlist(id).unwrap();
+    assert!(core.list_playlists().unwrap().is_empty());
+}
+
+#[test]
+fn validates_key_and_restores_identity_enabled_state() {
+    let temp = tempdir().unwrap();
+    let settings = || config(&temp, FfiSyncRole::Sender);
+    for n in [0, 31, 33] {
+        let mut bad = settings();
+        bad.identity_encryption_key = vec![0; n];
+        assert!(matches!(
+            SauceCore::new(bad),
+            Err(FfiError::InvalidInput { .. })
+        ));
+    }
+    let host = SauceCore::with_network(settings(), Network::Loopback).unwrap();
+    assert!(matches!(host.sync_now(), Err(FfiError::SyncStopped)));
+    host.set_sync_enabled(false).unwrap();
+    assert!(!host.sync_status().sync_enabled);
+    let id = host.start_sync().unwrap();
+    assert_eq!(host.start_sync().unwrap(), id);
+    assert!(host.create_pairing_ticket().is_err());
+    host.set_sync_enabled(true).unwrap();
+    host.stop_sync().unwrap();
+    assert!(!host.sync_status().is_running);
+    drop(host);
+    let mut bad = settings();
+    bad.identity_encryption_key[0] ^= 1;
+    let wrong = SauceCore::with_network(bad, Network::Loopback).unwrap();
+    assert!(wrong.start_sync().is_err());
+    let host = SauceCore::with_network(settings(), Network::Loopback).unwrap();
+    assert_eq!(host.start_sync().unwrap(), id);
+    assert!(host.sync_status().sync_enabled);
+    assert!(!temp.path().join("library.db.sauce-key").exists());
+}
+
+#[test]
+fn two_cores_pair_pull_audio_and_lyrics_emit_events_and_push_edits() {
+    let pc = tempdir().unwrap();
+    let mobile = tempdir().unwrap();
+    let sender =
+        SauceCore::with_network(config(&pc, FfiSyncRole::Sender), Network::Loopback).unwrap();
+    let receiver =
+        SauceCore::with_network(config(&mobile, FfiSyncRole::Receiver), Network::Loopback).unwrap();
+    let path = wave(&pc.path().join("song.wav"));
+    let id = sender
+        .import_local_file(path, FfiAssetKind::Song)
+        .unwrap()
+        .sauce_id;
+    let timed = "[00:00.20]Line one";
+    let original = sender
+        .save_asset_lyrics(id.clone(), timed.into(), true)
+        .unwrap();
+    let sender_id = sender.start_sync().unwrap();
+    let receiver_id = receiver.start_sync().unwrap();
+    let peer = receiver
+        .pair_with_ticket(sender.create_pairing_ticket().unwrap())
+        .unwrap();
+    assert_eq!(peer.peer_endpoint_id, sender_id);
+    assert_eq!(peer.role, FfiSyncRole::Sender);
+    assert_eq!(
+        sender.list_paired_peers().unwrap()[0].peer_endpoint_id,
+        receiver_id
+    );
+    assert_eq!(receiver.sync_status().paired_peer_count, 1);
+    let summary = receiver.sync_now().unwrap();
+    assert_eq!((summary.assets_synced, summary.files_transferred), (1, 2));
+    let local = receiver.get_asset(id.clone()).unwrap().unwrap();
+    assert_eq!(local.source, FfiAssetSource::Synced);
+    assert_eq!(local.blake3_hash, original.blake3_hash);
+    assert_eq!(local.version, original.version);
+    assert_eq!(
+        fs::read_to_string(local.lrc_path.as_ref().unwrap()).unwrap(),
+        timed
+    );
+    verify_hash(&local);
+    let events = receiver.poll_sync_events();
+    assert!(events.iter().any(|e| matches!(e,FfiSyncEvent::PeerConnected{peer_endpoint_id} if peer_endpoint_id==&sender_id)));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, FfiSyncEvent::ManifestCompared { to_download: 1 })));
+    assert!(events.iter().any(|e| matches!(e,FfiSyncEvent::TransferProgress{bytes_done,bytes_total,..} if bytes_done==bytes_total)));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e,FfiSyncEvent::AssetSynced{sauce_id,version:2,..} if sauce_id==&id)));
+    assert!(receiver.poll_sync_events().is_empty());
+    assert_eq!(receiver.sync_now().unwrap().files_transferred, 0);
+    let changed = sender
+        .update_asset_metadata(
+            id.clone(),
+            FfiMetadataPatch {
+                title: Some("New title".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let current = receiver.get_asset(id.clone()).unwrap().unwrap();
+        if current.version == changed.version {
+            assert_eq!(current.title, "New title");
+            assert_eq!(current.file_path, local.file_path);
+            verify_hash(&current);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "missing live edit: {:?}",
+            receiver.poll_sync_events()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    sender.notify_library_changed().unwrap();
+    receiver.remove_paired_peer(sender_id).unwrap();
+    assert!(receiver.list_paired_peers().unwrap().is_empty());
+    assert!(receiver
+        .poll_sync_events()
+        .iter()
+        .any(|e| matches!(e, FfiSyncEvent::PeerDisconnected { .. })));
+    receiver.set_sync_enabled(false).unwrap();
+    assert!(receiver.sync_now().is_err());
+    receiver.stop_sync().unwrap();
+    sender.stop_sync().unwrap();
+}

@@ -1,0 +1,5 @@
+module sauce_ffiFFI {
+    header "sauce_ffiFFI.h"
+    header "sauce_audio_rt.h"
+    export *
+}

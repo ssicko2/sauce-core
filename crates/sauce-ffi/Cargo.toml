@@ -1,0 +1,26 @@
+[package]
+name = "sauce-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[dependencies]
+sauce-dsp.workspace = true
+sauce-tags.workspace = true
+sauce-db.workspace = true
+sauce-sync.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
+
+# Keep the host binding generator out of both mobile libraries.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }
+
+[dev-dependencies]
+hound.workspace = true
+image.workspace = true
+tempfile.workspace = true
