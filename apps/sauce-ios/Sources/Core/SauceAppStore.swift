@@ -93,6 +93,8 @@ final class SauceAppStore: ObservableObject {
     @Published private(set) var loadedStems: FfiStemPaths?
     @Published private(set) var stemSplitState: StemSplitState = .idle
     @Published private(set) var stemCacheSummary = StemCacheSummary()
+    @Published private(set) var lastSplitDiagnostics = ""
+    private var resumeAfterSplit: String?
     @Published private(set) var splitTrackPath: String?
     @Published private(set) var cancellingSplit = false
     @Published private(set) var stemFilesBusy = false
@@ -288,6 +290,8 @@ final class SauceAppStore: ObservableObject {
     }
 
     func send(_ command: TransportCommand) {
+        // A user command, track change or interruption supersedes a split-induced pause.
+        resumeAfterSplit = nil
         guard let core, let audio else { return }
         do {
             switch command {
@@ -766,7 +770,22 @@ extension SauceAppStore {
         }
     }
 
-    func startStemSplitForCurrentTrack() {
+    func refreshSplitDiagnostics() async {
+        let contents = await Task.detached(priority: .utility) { StemSplitLog.read() }.value
+        if !Task.isCancelled && contents != lastSplitDiagnostics { lastSplitDiagnostics = contents }
+    }
+
+    private func prepareForStemSession() async -> Bool {
+        await covers.removeAll()
+        await palettes.removeAll()
+        guard !Task.isCancelled, StemSplitLog.availableMB < 700, playing,
+              loadingID == nil, let current else { return resumeAfterSplit != nil }
+        send(.pause)
+        resumeAfterSplit = current.sauceId
+        return true
+    }
+
+    func startStemSplitForCurrentTrack(experimentalCoreML: Bool = false) {
         guard let track = current, let core, canManageStems else { return }
         guard assets.first(where: { $0.sauceId == track.sauceId })?.blake3Hash == track.blake3Hash else {
             message = "Reload the updated track before splitting."
@@ -774,14 +793,20 @@ extension SauceAppStore {
         }
         if cachedStems != nil { loadTrackStems(); return }
         splitTrackPath = track.filePath
+        lastSplitDiagnostics = ""
         stemSplitState = stemCacheSummary.modelDownloaded ? .decoding :
             .downloadingModel(progress: 0, downloadedMB: 0, totalMB: Double(StemSplitterService.modelBytes) / 1e6)
         let previousIdle = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
         let (updates, sink) = AsyncStream<StemSplitState>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let preflight: StemPreflight = { [weak self] in
+            guard let self else { return false }
+            return await self.prepareForStemSession()
+        }
         let job = Task.detached(priority: .utility) {
             defer { sink.finish() }
-            return try await StemSplitterService.split(track, core: core) { state in
+            return try await StemSplitterService.split(track, core: core, experimentalCoreML: experimentalCoreML,
+                                                       preflight: preflight) { state in
                 sink.yield(state)
             }
         }
@@ -798,8 +823,13 @@ extension SauceAppStore {
                 if case .decoding = state { refreshStemCacheSummary() }
                 stemSplitState = state
             }
+            let result = await job.result
+            if let pausedID = resumeAfterSplit {
+                resumeAfterSplit = nil
+                if current?.sauceId == pausedID && loadingID == nil && !playing { send(.play) }
+            }
             do {
-                let paths = try await job.value
+                let paths = try result.get()
                 stemSplitState = .idle
                 // A long split may finish after a skip, remote update or metadata edit.
                 guard current?.sauceId == track.sauceId, current?.blake3Hash == track.blake3Hash,

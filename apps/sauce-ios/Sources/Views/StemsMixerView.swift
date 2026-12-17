@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct StemsMixerView: View {
     let snapshot: FfiPlaybackSnapshot
     @EnvironmentObject private var store: SauceAppStore
+    @EnvironmentObject private var settings: AppAppearanceSettings
     @Environment(\.signature) private var signature
     @AppStorage("autoLoadCachedStems") private var autoLoad = false
     @State private var chooseFolder = false
@@ -49,7 +50,9 @@ struct StemsMixerView: View {
                                 Label("Load Cached Stems", systemImage: "waveform")
                             }.buttonStyle(StagePill(active: true))
                         } else {
-                            Button { store.startStemSplitForCurrentTrack() } label: {
+                            Button {
+                                store.startStemSplitForCurrentTrack(experimentalCoreML: settings.experimentalCoreMLStems)
+                            } label: {
                                 Label("SPLIT STEMS", systemImage: "waveform.badge.plus")
                             }
                             .buttonStyle(StagePill(active: true))

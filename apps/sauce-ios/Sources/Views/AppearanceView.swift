@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AppearanceView: View {
     @EnvironmentObject private var settings: AppAppearanceSettings
@@ -78,6 +79,17 @@ struct AppearanceView: View {
             }
             if store.splitTrackPath != nil { StemProgressCard() }
             VStack(alignment: .leading, spacing: 6) {
+                Toggle("CoreML Acceleration (Experimental)", isOn: $settings.experimentalCoreMLStems)
+                    .disabled(store.splitTrackPath != nil)
+                Text("May exceed iOS memory limits on large stem models.")
+                    .font(.footnote).foregroundStyle(Ink.secondary)
+                if !settings.experimentalCoreMLStems {
+                    Label("Low-Memory CPU", systemImage: "cpu")
+                        .font(.caption.weight(.medium)).foregroundStyle(Ink.secondary)
+                }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
                 Text("HTDemucs").font(.subheadline.bold())
                 Text(summary.modelDownloaded ? "Downloaded • \(modelMB) MB" : "Not downloaded (166 MB on first split)")
                     .font(.footnote).foregroundStyle(Ink.secondary)
@@ -103,8 +115,43 @@ struct AppearanceView: View {
                         Text("Removes on-device splits and cached copies of imported stems. Original folders, synced files and exports stay on your phone.")
                     }
             }
+            Divider()
+            splitDiagnostics
         }
         .font(.subheadline)
         .studioGlass()
+    }
+
+    private var splitDiagnostics: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Last Split Diagnostics").font(.subheadline.bold())
+                Spacer()
+                Button("Copy Log") { UIPasteboard.general.string = store.lastSplitDiagnostics }
+                    .buttonStyle(SmallPill())
+                    .disabled(store.lastSplitDiagnostics.isEmpty)
+            }
+            if store.lastSplitDiagnostics.isEmpty {
+                Text("No split recorded yet.").font(.footnote).foregroundStyle(Ink.secondary)
+            } else {
+                ScrollView {
+                    Text(verbatim: store.lastSplitDiagnostics)
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .defaultScrollAnchor(.bottom)
+                .frame(height: 148)
+                .padding(10)
+                .background(Ink.recessed, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .task(id: store.splitTrackPath) {
+            repeat {
+                await store.refreshSplitDiagnostics()
+                guard store.splitTrackPath != nil else { return }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            } while !Task.isCancelled
+        }
     }
 }

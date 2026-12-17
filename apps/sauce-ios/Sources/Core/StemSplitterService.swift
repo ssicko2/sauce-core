@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 enum StemSplitState: Equatable, Sendable {
     case idle
@@ -23,14 +24,45 @@ struct StemFailure: LocalizedError {
 }
 
 typealias StemProgress = @Sendable (StemSplitState) -> Void
+typealias StemPreflight = @MainActor @Sendable () async -> Bool
+
+// One writer, owned by the detached split job. A process killed during a native
+// call cannot run a defer, so commit each milestone before taking the next step.
+final class StemSplitLog {
+    private static let file = StemSplitterService.cacheRoot.appendingPathComponent("last-split.log")
+    private let handle: FileHandle
+    private let timestamp = ISO8601DateFormatter()
+
+    static var availableMB: Int { Int(os_proc_available_memory() / (1024 * 1024)) }
+
+    init() throws {
+        try FileManager.default.createDirectory(at: StemSplitterService.cacheRoot, withIntermediateDirectories: true)
+        try Data().write(to: Self.file, options: .atomic)
+        handle = try FileHandle(forWritingTo: Self.file)
+        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    }
+
+    deinit { try? handle.close() }
+
+    func record(_ event: String, availableMB: Int = StemSplitLog.availableMB) throws {
+        let detail = event.components(separatedBy: .newlines).joined(separator: " ")
+        let line = "\(timestamp.string(from: Date())) \(detail) availMB=\(availableMB)\n"
+        try handle.write(contentsOf: Data(line.utf8))
+        try handle.synchronize()
+    }
+
+    static func read() -> String {
+        (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+    }
+}
 
 enum StemSplitterService {
     static let modelBytes: Int64 = 165_612_636
     private static let digest = "d05c269d0178d2a72ad484b10b11dd370193fc923201c3b27a99f848745db70a"
-    private static let source = URL(string: "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs_fp16weights.onnx")!
-    private static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private static let filename = "htdemucs_fp16weights.onnx"
+    private static let support = URL.applicationSupportDirectory
     static let cacheRoot = support.appendingPathComponent("Stems", isDirectory: true)
-    private static let model = support.appendingPathComponent("Models").appendingPathComponent(source.lastPathComponent)
+    private static let model = support.appendingPathComponent("Models").appendingPathComponent(filename)
 
     private static func byteCount(_ file: URL) -> Int64 {
         Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -94,6 +126,9 @@ enum StemSplitterService {
 
     private static func ensureModel(_ progress: @escaping StemProgress) async throws {
         if try verified(model) { return }
+        guard let source = URL(string: "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/\(filename)") else {
+            throw URLError(.badURL)
+        }
         let fm = FileManager.default
         var root = model.deletingLastPathComponent()
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -116,11 +151,33 @@ enum StemSplitterService {
         }
     }
 
-    static func split(_ track: FfiSauceAsset, core: SauceCore, progress: @escaping StemProgress) async throws -> FfiStemPaths {
+    static func split(_ track: FfiSauceAsset, core: SauceCore, experimentalCoreML: Bool,
+                      preflight: StemPreflight, progress: @escaping StemProgress) async throws -> FfiStemPaths {
+        let log = try StemSplitLog()
+        try log.record("start")
+        do {
+            let paths = try await separate(track, core: core, experimentalCoreML: experimentalCoreML,
+                                           log: log, preflight: preflight, progress: progress)
+            try log.record("complete")
+            return paths
+        } catch {
+            let reason = Task.isCancelled ? "cancelled" : error.localizedDescription
+            try? log.record("error: \(reason)")
+            throw error
+        }
+    }
+
+    private static func separate(_ track: FfiSauceAsset, core: SauceCore, experimentalCoreML: Bool,
+                                 log: StemSplitLog, preflight: StemPreflight,
+                                 progress: @escaping StemProgress) async throws -> FfiStemPaths {
         guard let cache = MixFiles.cacheFolder(for: track) else { throw StemFailure("Reindex this track before splitting.") }
-        if let paths = MixFiles.stems(for: track) { return paths }
+        if let paths = MixFiles.stems(for: track) {
+            try log.record("cache_hit")
+            return paths
+        }
         try Task.checkCancellation()
         try await ensureModel(progress)
+        try log.record("model_ready bytes=\(byteCount(model))")
         try Task.checkCancellation()
         progress(.decoding)
         let fm = FileManager.default
@@ -131,13 +188,17 @@ enum StemSplitterService {
         let info: FfiStemSourceInfo
         do {
             defer { try? fm.removeItem(at: wav) }
-            info = try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
-                try core.prepareStemSourceWav(sourcePath: track.filePath, outputWavPath: wav.path)
+            try log.record("decode_start")
+            info = try autoreleasepool {
+                try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                    try core.prepareStemSourceWav(sourcePath: track.filePath, outputWavPath: wav.path)
+                }
             }
+            try log.record("decode_done frames=\(info.totalFrames)")
             try Task.checkCancellation()
-            try autoreleasepool {
-                try StemSeparation.run(source: wav, info: info, model: model, folder: staging, progress: progress)
-            }
+            try await StemSeparation.run(source: wav, info: info, model: model, folder: staging,
+                                         experimentalCoreML: experimentalCoreML, log: log,
+                                         preflight: preflight, progress: progress)
         }
         try Task.checkCancellation()
         progress(.saving)

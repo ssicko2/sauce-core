@@ -32,7 +32,8 @@ enum KeychainKeyStore {
         if let key = try read() { return key }
         var bytes = [UInt8](repeating: 0, count: 32)
         let status = bytes.withUnsafeMutableBufferPointer { buffer in
-            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+            guard let base = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, buffer.count, base)
         }
         try check(status)
         let key = Data(bytes)

@@ -9,6 +9,8 @@ actor CoverCache {
         images.countLimit = 200
     }
 
+    func removeAll() { images.removeAllObjects() }
+
     func invalidate(_ id: String) {
         for size in [160, 1100] { images.removeObject(forKey: "\(id)-\(size)" as NSString) }
     }

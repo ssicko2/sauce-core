@@ -29,6 +29,7 @@ actor CoverPaletteExtractor {
     private var cache: [String: (digest: String, palette: CoverPalette)] = [:]
 
     func invalidate(_ id: String) { cache.removeValue(forKey: id) }
+    func removeAll() { cache.removeAll() }
 
     func palette(for asset: FfiSauceAsset, cover: UIImage?) -> CoverPalette {
         guard let image = cover?.cgImage else { return .fallback }
