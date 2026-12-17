@@ -2,7 +2,7 @@ name: SauceApp
 packages:
   OnnxRuntime:
     url: https://github.com/microsoft/onnxruntime-swift-package-manager
-    from: "1.24.0"
+    from: "1.24.3"
 options:
   deploymentTarget:
     iOS: "17.0"
