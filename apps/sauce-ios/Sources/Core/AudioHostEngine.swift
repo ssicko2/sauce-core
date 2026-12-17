@@ -67,7 +67,7 @@ final class AudioHostEngine {
     private let engine = AVAudioEngine()
     private let core: SauceCore
     private var source: AVAudioSourceNode?
-    private var sourceRate: Double = 0
+    private(set) var sourceRate: Double = 0
     private var interrupted = false
     private var resumeAfterInterruption = false
     private var observers: [NSObjectProtocol] = []

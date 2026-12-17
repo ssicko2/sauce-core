@@ -125,6 +125,8 @@ struct PlaylistDetail: View {
         .listStyle(.plain).scrollContentBackground(.hidden).background(Ink.canvas)
         .navigationTitle(playlist.name).navigationBarTitleDisplayMode(.large)
         .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(Ink.chrome, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(role: .destructive) { deleting = true } label: {

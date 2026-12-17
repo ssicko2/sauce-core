@@ -1,4 +1,8 @@
 name: SauceApp
+packages:
+  OnnxRuntime:
+    url: https://github.com/microsoft/onnxruntime-swift-package-manager
+    from: "1.24.0"
 options:
   deploymentTarget:
     iOS: "17.0"
@@ -17,7 +21,7 @@ targets:
         PRODUCT_NAME: SauceApp
         PRODUCT_BUNDLE_IDENTIFIER: com.sauceproject.sauce
         MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "2"
+        CURRENT_PROJECT_VERSION: "5"
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
         INFOPLIST_FILE: Resources/Info.plist
@@ -26,8 +30,14 @@ targets:
         # Xcode's Swift 5 language mode includes Swift 5.9 and newer toolchains.
         SWIFT_VERSION: "5.0"
         CLANG_ENABLE_MODULES: YES
+        # Include the static Objective-C categories on ORTSessionOptions.
+        OTHER_LDFLAGS: ["$(inherited)", "-ObjC"]
         DEAD_CODE_STRIPPING: YES
     dependencies:
+      - package: OnnxRuntime
+        product: onnxruntime
+      - sdk: CoreML.framework
+      - sdk: Accelerate.framework
       - framework: Generated/SauceCoreFFI.xcframework
         embed: false
       - sdk: AVFoundation.framework

@@ -244,6 +244,7 @@ pub struct FfiPlaybackSnapshot {
 }
 
 pub(crate) struct Player {
+    source_path: String,
     engine: Option<AudioRenderEngine>,
     volume: f32,
     dsp: DspParams,
@@ -259,6 +260,7 @@ pub(crate) struct Player {
 impl Default for Player {
     fn default() -> Self {
         Self {
+            source_path: String::new(),
             engine: None,
             volume: 1.,
             dsp: DspParams::default(),
@@ -346,14 +348,68 @@ impl Player {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct FfiStemSourceInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub total_frames: u64,
+    pub duration_secs: f64,
+}
+
 #[uniffi::export]
 impl SauceCore {
+    pub fn prepare_stem_source_wav(
+        &self,
+        source_path: String,
+        output_wav_path: String,
+    ) -> Result<FfiStemSourceInfo, FfiError> {
+        let total_frames = sauce_dsp::prepare_stem_source_wav(
+            Path::new(&source_path),
+            Path::new(&output_wav_path),
+        )?;
+        Ok(FfiStemSourceInfo {
+            sample_rate: sauce_dsp::STEM_RATE,
+            channels: 2,
+            total_frames,
+            duration_secs: total_frames as f64 / f64::from(sauce_dsp::STEM_RATE),
+        })
+    }
+
     pub fn load_track(
         &self,
         audio_path: String,
         stem_paths: Option<FfiStemPaths>,
     ) -> Result<FfiPlaybackSnapshot, FfiError> {
-        let mut engine = AudioRenderEngine::open(audio_path, 48000)?;
+        // Adding stems to the playing master must not pause, decode the master
+        // again or rewind to the position where the user started the split.
+        if let Some(paths) = &stem_paths {
+            let live_rate = {
+                let player = self.audio.control();
+                player
+                    .engine
+                    .as_ref()
+                    .filter(|engine| {
+                        player.source_path == audio_path
+                            && engine.is_playing()
+                            && !player.stem_mix.active
+                    })
+                    .map(AudioRenderEngine::source_rate)
+            };
+            if let Some(rate) = live_rate {
+                let prepared = sauce_dsp::engine::PreparedStems::open(paths.paths(), rate)?;
+                let mut player = self.audio.control();
+                if player.source_path != audio_path {
+                    return Err(invalid("Track changed while loading stems"));
+                }
+                player.loaded()?.attach_prepared(prepared)?;
+                player.stem_mix = StemMixParams {
+                    active: true,
+                    ..Default::default()
+                };
+                return Ok(player.snapshot());
+            }
+        }
+        let mut engine = AudioRenderEngine::open(&audio_path, 48000)?;
         if let Some(paths) = &stem_paths {
             engine.attach_stems(paths.paths())?;
         }
@@ -363,6 +419,7 @@ impl SauceCore {
         engine.set_dsp_params(p.dsp);
         engine.set_time_pitch_params(p.time_pitch);
         let next = Player {
+            source_path: audio_path,
             volume: p.volume,
             dsp: p.dsp,
             time_pitch: p.time_pitch,

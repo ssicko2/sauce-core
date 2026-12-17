@@ -9,6 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 mod library;
+mod relocation;
 mod sync;
 pub use library::Playlist;
 pub use sync::{Stem, StoredPeer};

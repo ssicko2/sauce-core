@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject private var store: SauceAppStore
@@ -15,17 +16,25 @@ struct ContentView: View {
                     }
                 })) {
                     LibraryView()
+                        .toolbarBackground(Ink.chrome, for: .tabBar)
+                        .toolbarBackground(.visible, for: .tabBar)
                         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
                         .tabItem { Label("Library", systemImage: "square.stack.fill") }
                         .tag(SauceTab.library)
                     PlayerView()
+                        .toolbarBackground(Ink.chrome, for: .tabBar)
+                        .toolbarBackground(.visible, for: .tabBar)
                         .tabItem { Label("Player", systemImage: "waveform") }
                         .tag(SauceTab.player)
                     EditView()
+                        .toolbarBackground(Ink.chrome, for: .tabBar)
+                        .toolbarBackground(.visible, for: .tabBar)
                         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
                         .tabItem { Label("Edit", systemImage: "square.and.pencil") }
                         .tag(SauceTab.edit)
                     SyncView()
+                        .toolbarBackground(Ink.chrome, for: .tabBar)
+                        .toolbarBackground(.visible, for: .tabBar)
                         .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
                         .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
                         .tag(SauceTab.sync)
@@ -44,6 +53,8 @@ struct ContentView: View {
             }
         }
         .foregroundStyle(Ink.primary)
+        .sheet(item: $store.bounce) { bounce in MixResultSheet(bounce: bounce) }
+        .sheet(item: $store.stemShare) { share in StemShareSheet(files: share.files) }
         .overlay(alignment: .top) {
             if let text = store.toast {
                 Label(text, systemImage: "checkmark.circle.fill")
@@ -55,6 +66,16 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: store.toast)
+        // Native scroll views can underlap a hidden navigation bar. Keep
+        // the system indicators on a solid canvas, including during bounce.
+        .overlay {
+            GeometryReader { bounds in
+                let top = bounds.safeAreaInsets.top
+                Ink.canvas.frame(height: top).offset(y: -top)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .alert("sauce.", isPresented: Binding(get: { store.message != nil },
                                               set: { if !$0 { store.message = nil } })) {
             Button("OK") { store.message = nil }
@@ -108,4 +129,14 @@ private struct MiniPlayer: View {
             .background(Ink.canvas.opacity(0.94))
         }
     }
+}
+
+private struct StemShareSheet: UIViewControllerRepresentable {
+    let files: [URL]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: files, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

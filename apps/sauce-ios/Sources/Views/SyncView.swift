@@ -77,7 +77,8 @@ struct SyncView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Ink.canvas)
+        .clipped()
+        .background { Ink.canvas.ignoresSafeArea() }
         .scrollDismissesKeyboard(.interactively)
     }
 
@@ -85,6 +86,7 @@ struct SyncView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Image(systemName: sync.enabled ? "dot.radiowaves.left.and.right" : "pause.circle")
+                    .foregroundStyle(sync.enabled ? Ink.active : Ink.muted)
                 Text(sync.status?.isRunning == true ? "Sync Running" : "Sync Stopped").font(.headline)
                 Spacer()
                 if sync.busy { ProgressView() }

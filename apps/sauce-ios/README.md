@@ -1,6 +1,23 @@
 # sauce. for iPhone
 
-Version 0.1.0 (build 2) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+Version 0.1.0 (build 5) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+
+## Mix Mode Studio
+
+1. Play a track and tap **Mix Mode**. Tap the record to pause or resume. To keep the record visible in Listening Mode, open the settings gear in Library or Sync and enable **Always Show Vinyl**. The finish and custom color persist between launches.
+2. Drag the top waveform grips to trim the track. Use **Set A** and **Set B** at the playhead, then enable **A–B Loop**. The lower grips adjust the loop. **Reset Region** restores the whole track.
+3. Drag an EQ point or rotary control vertically. Double-tap to reset it. The compressor amount controls threshold and ratio together. Tap the ellipsis for individual adjustments. **Bypass** switches off the FX chain. **Reset** also restores tempo, pitch, trim, loop and stem levels.
+4. **Vinyl Link** couples pitch and speed. With it off, adjust them independently. Switching tracks preserves session effects and speed settings and starts with fresh region and stem controls.
+5. Tap **Split Stems** to separate the current track. To use existing files instead, tap **Load Folder** and select a folder with aligned, equal-duration `vocals.wav`, `drums.wav`, `bass.wav` and `other.wav`. Use the **Original / Stems** control to compare, then try **Acapella**, **Instrumental** or individual mute and solo buttons.
+6. **Export Mix** writes a 24-bit WAV in `Documents/Exports/`, adds it to the library and offers playback and sharing. The bounce captures one pass of the trimmed audio with the selected source, effects and pitch/tempo. The playback loop and device volume are excluded. **Play Export** auditions the rendered audio at normal speed with neutral effects. Your session settings return on the next regular track. Export twice to check that both files remain available.
+
+## On-device separation
+
+The first split downloads [HTDemucs FP16 weights](https://huggingface.co/StemSplitio/htdemucs-onnx) once (166 MB) and verifies SHA-256 before installation. Audio stays on the phone. Keep the app in the foreground during the split. The phone stays awake while the job runs. If CoreML cannot load or run the graph, the app retries on CPU. **Cancel** stops a download immediately or finishes the current decode or inference step before discarding temporary files.
+
+Allow about 64 MB of free space per minute of audio during splitting, plus storage for the model. The finished four stereo WAVs occupy about 42 MB per minute. Splits and imported copies live in `Library/Application Support/Stems/<audio BLAKE3 hash>/`. Loading a matching track in Mix Mode attaches its stems automatically. For Listening Mode enable **Auto-load cached stems** or tap **Load Cached Stems** in the mixer.
+
+**Save Stems** writes four named WAVs into a new `Documents/Exports/<title> Stems/` folder and opens the iOS share sheet. **Settings → AI Stem Splitter** shows model and cache sizes. **Clear Stem Cache** removes generated and imported cache copies. **Delete Model** removes just the model. Both actions preserve exports, synced files and original tracks.
 
 ## Upgrading from build 1
 
@@ -8,11 +25,11 @@ The iPhone now pairs as a bidirectional device. A PC that remembers the old rece
 
 The metadata patch now includes an optional asset kind. Regenerate the bindings and native library together with the existing build script. Both CI workflows run it automatically.
 
-## Try build 2 on an iPhone
+## Library and player checks on an iPhone
 
 1. In **Library**, try a title, artist or album search and the kind filters. Hold a row to edit it or add it to a playlist. Use **Play All** to queue the playlist. Swiping a playlist row removes only its membership. **Remove from Library** keeps the file, so a future scan or sync can restore it. **Delete File** also removes the original and its associated sidecar and stems, including in linked folders.
 2. Play two tracks with different covers. Check the four edge colors, the artwork transition and Lock Screen controls. Open the gear in **Library** or **Sync** to change the theme or turn off the dynamic accent. Check that the choices survive a restart.
-3. Swipe up on the cover or tap **LYRICS**. Tap a timed line to seek. On a track without lyrics, choose **Add or Fetch Lyrics**. Use **DSP** for EQ, reverb, tempo, pitch and Vinyl Link.
+3. Swipe up on the cover or tap **LYRICS**. Tap a timed line to seek. On a track without lyrics, choose **Add or Fetch Lyrics**. Use **Mix Mode** for EQ, reverb, tempo, pitch and Vinyl Link.
 4. Try **Edit** on a test copy first. Selecting a photo or image saves the cover immediately. Metadata and lyrics each have a separate Save button. Check the version badge, cover, title and lyrics while playback continues. A linked provider must allow writes in the same folder as the track.
 5. **Fetch Lyrics** sends the search terms to the lyrics services. Recheck a shorter title, preview a match and choose **Use This Version**. Alternatively load a local LRC or text file. Nudge timing by 0.1 seconds and save. **Clear** empties only the draft. An existing LRC file takes playback priority over embedded lyrics. Leave sidecar writing on to refresh that file with timed text.
 
@@ -67,7 +84,7 @@ If no peers connect, confirm both devices are online, **Sync Enabled** is on and
 
 - **Import Files** copies external selections into `Documents/Imports`. Files already inside the app are indexed in place. **Link Folder** saves a security-scoped bookmark and scans the folder in place. If a provider revokes access, link it again. Make remote files available offline before playing them. [Apple documents folder access and bookmarks here](https://developer.apple.com/documentation/uikit/providing-access-to-directories).
 - **Refresh** repeats the launch scan for **Files → On My iPhone → sauce.** and linked folders. The receiver manages `Documents/Synced` itself. The scanner skips that subtree to preserve incoming UUIDs, kinds, titles and versions. Synced filenames are stable UUIDs. The database lives in Application Support.
-- The player reads a Rust snapshot about 18 times per second while playing. Only the two-channel buffer conversion and the C render call run on the audio thread. The UI polls sync events every half second while running. The original source clock drives the scrubber and LRC highlight.
+- The player reads a Rust snapshot about 29 times per second while playing. The scrubber interpolates between snapshots on the display timeline. Only the two-channel buffer conversion and the C render call run on the audio thread. The UI polls sync events every half second while running. The original source clock drives the scrubber and LRC highlight.
 
 ## Reproduce the build on a Mac
 
@@ -84,6 +101,6 @@ xcodebuild -project SauceApp.xcodeproj -scheme SauceApp -configuration Release \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
 ```
 
-The [build script](../../scripts/build-ios-xcframework.sh) regenerates bindings from the macOS dylib, builds the device static library, packages both header modules and type-checks all Swift sources with the iPhoneOS SDK. The [XcodeGen spec](project.yml) links the static XCFramework without embedding it. The device-only slice has no simulator architecture. Keep generated files out of version control and regenerate before opening the project after any Rust API change.
+The [build script](../../scripts/build-ios-xcframework.sh) regenerates bindings from the macOS dylib, builds the device static library, packages both header modules, type-checks the generated bridge and parses the app sources. The [XcodeGen spec](project.yml) links the static XCFramework without embedding it. Xcode resolves the [Microsoft ONNX Runtime package](https://github.com/microsoft/onnxruntime-swift-package-manager) and type-checks the full app during the device build. The device-only slice has no simulator architecture. Keep generated files out of version control and regenerate before opening the project after any Rust API change.
 
 If the first run fails, check the first failed step. A Swift module import error calls for checking `Generated/SauceCoreFFI.xcframework/ios-arm64/Headers/module.modulemap` for both `sauce_ffiFFI` and `sauce_audio_rt`. Link errors for `nw_*` or `res_9_*` point to the Network framework or libresolv. The Rust database already bundles SQLite. For an audio smoke test, check stereo playback, route changes between speaker and headphones, pause on disconnect, interruptions, remote scrubbing and resuming after locking the phone.

@@ -198,6 +198,123 @@ fn playback_routes_seek_silence_and_bounce() {
 }
 
 #[test]
+fn stem_source_wav_converts_mono_and_attaches_to_native_rate() {
+    let temp = tempdir().unwrap();
+    let core = core(&temp);
+    let src = temp.path().join("mono.wav");
+    let mut wav = hound::WavWriter::create(
+        &src,
+        hound::WavSpec {
+            sample_rate: 48000,
+            channels: 1,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..48001 {
+        wav.write_sample(
+            ((i as f64 * 440. * std::f64::consts::TAU / 48000.).sin() * 16384.) as i16,
+        )
+        .unwrap();
+    }
+    wav.finalize().unwrap();
+    let src = src.to_string_lossy().into_owned();
+    let out = temp
+        .path()
+        .join("converted.wav")
+        .to_string_lossy()
+        .into_owned();
+    let info = core
+        .prepare_stem_source_wav(src.clone(), out.clone())
+        .unwrap();
+    assert_eq!(
+        (info.sample_rate, info.channels, info.total_frames),
+        (44100, 2, 44101)
+    );
+    assert_eq!(info.duration_secs, 44101. / 44100.);
+    let mut reader = hound::WavReader::open(&out).unwrap();
+    let samples: Vec<_> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(samples.len(), 88202);
+    for (i, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(pair[0], pair[1]);
+        let expected = 0.5 * (i as f64 * 440. * std::f64::consts::TAU / 44100.).sin();
+        assert!((pair[0] as f64 - expected).abs() < 0.005);
+    }
+    let paths = FfiStemPaths {
+        vocals: out.clone(),
+        drums: out.clone(),
+        bass: out.clone(),
+        other: out.clone(),
+    };
+    core.load_track(src.clone(), None).unwrap();
+    core.play();
+    let mut buf = [0.; 4096];
+    pull(core.render_handle(), &mut buf, 48000);
+    let before = core.get_playback_snapshot();
+    let state = core.load_track(src.clone(), Some(paths)).unwrap();
+    assert!(state.is_playing && state.position_secs > 0.);
+    assert_eq!(state.position_secs, before.position_secs);
+    assert!(state.stem_mix.active);
+    assert_eq!(state.duration_secs, 48001. / 48000.);
+    pull(core.render_handle(), &mut buf, 48000);
+    assert!(buf.iter().any(|s| s.abs() > 0.01));
+    assert!(core.prepare_stem_source_wav(src.clone(), src).is_err());
+}
+
+#[test]
+fn stem_source_wav_streams_supported_codecs_and_preserves_output_on_failure() {
+    let temp = tempdir().unwrap();
+    let core = core(&temp);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let out = temp
+        .path()
+        .join("converted.wav")
+        .to_string_lossy()
+        .into_owned();
+    for name in [
+        "tone.ogg",
+        "tone.flac",
+        "tone.mp3",
+        "tone.aiff",
+        "tone-alac.m4a",
+        "silence-aac.m4a",
+    ] {
+        let src = root.join(name).to_string_lossy().into_owned();
+        let original = core.load_track(src.clone(), None).unwrap();
+        let info = core.prepare_stem_source_wav(src, out.clone()).unwrap();
+        let mut reader = hound::WavReader::open(&out).unwrap();
+        assert_eq!(
+            reader.spec(),
+            hound::WavSpec {
+                sample_rate: 44100,
+                channels: 2,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float
+            }
+        );
+        assert_eq!(u64::from(reader.duration()), info.total_frames);
+        assert_eq!(info.duration_secs, info.total_frames as f64 / 44100.);
+        assert!((info.duration_secs - original.duration_secs).abs() < 1. / 44100.);
+        let samples: Vec<_> = reader.samples::<f32>().map(Result::unwrap).collect();
+        assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.));
+        if name.starts_with("tone") {
+            assert!(samples.iter().any(|s| s.abs() > 0.001), "{name}");
+        }
+    }
+    let before = fs::read(&out).unwrap();
+    assert!(core
+        .prepare_stem_source_wav("missing.wav".into(), out.clone())
+        .is_err());
+    assert_eq!(fs::read(out).unwrap(), before);
+    assert!(!fs::read_dir(temp.path()).unwrap().any(|p| p
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".part")));
+}
+
+#[test]
 fn stem_metering_loop_and_rate_changes_are_allocation_free() {
     let temp = tempdir().unwrap();
     let core = core(&temp);
@@ -489,6 +606,77 @@ fn validates_key_and_restores_identity_enabled_state() {
     assert_eq!(host.start_sync().unwrap(), id);
     assert!(host.sync_status().sync_enabled);
     assert!(!temp.path().join("library.db.sauce-key").exists());
+}
+
+#[test]
+fn startup_repairs_moved_ios_container_before_playback() {
+    let temp = tempdir().unwrap();
+    let old = temp.path().join("old_container");
+    let new = temp.path().join("new_container");
+    let settings = |root: &Path| FfiCoreConfig {
+        db_path: root
+            .join("Library/Application Support/library.db")
+            .to_str()
+            .unwrap()
+            .into(),
+        sync_dir: root.join("Documents/Synced").to_str().unwrap().into(),
+        ..config(&temp, FfiSyncRole::Receiver)
+    };
+    fs::create_dir_all(old.join("Library/Application Support")).unwrap();
+    let before = {
+        let sender =
+            SauceCore::with_network(config(&temp, FfiSyncRole::Sender), Network::Loopback).unwrap();
+        let phone = SauceCore::with_network(settings(&old), Network::Loopback).unwrap();
+        let track = sender
+            .import_local_file(wave(&temp.path().join("demo.wav")), FfiAssetKind::Beat)
+            .unwrap();
+        let id = track.sauce_id;
+        let image = image::RgbImage::from_pixel(32, 32, image::Rgb([12, 45, 98]));
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        sender
+            .update_asset_cover_art(id.clone(), png.into_inner())
+            .unwrap();
+        sender
+            .save_asset_lyrics(id.clone(), "[00:00.20]Moved".into(), true)
+            .unwrap();
+        sender.start_sync().unwrap();
+        phone.start_sync().unwrap();
+        phone
+            .pair_with_ticket(sender.create_pairing_ticket().unwrap())
+            .unwrap();
+        phone.sync_now().unwrap();
+        phone.stop_sync().unwrap();
+        sender.stop_sync().unwrap();
+        phone.get_asset(id).unwrap().unwrap()
+    };
+    assert_eq!(before.source, FfiAssetSource::Synced);
+    fs::rename(&old, &new).unwrap();
+    assert!(!Path::new(&before.file_path).exists());
+    assert!(!Path::new(before.lrc_path.as_ref().unwrap()).exists());
+    let phone = SauceCore::new(settings(&new)).unwrap();
+    let track = phone.get_asset(before.sauce_id.clone()).unwrap().unwrap();
+    let root = new.join("Documents/Synced").canonicalize().unwrap();
+    let audio = root.join(format!("{}.wav", before.sauce_id));
+    assert_eq!(Path::new(&track.file_path), audio);
+    assert_eq!(
+        track.lrc_path.as_deref(),
+        audio.with_extension("lrc").to_str()
+    );
+    assert_eq!(track.version, before.version);
+    assert_eq!(track.blake3_hash, before.blake3_hash);
+    assert_eq!(track.updated_at, before.updated_at);
+    let path = track.file_path;
+    phone.load_track(path.clone(), None).unwrap();
+    assert!(phone.read_track_metadata(path.clone()).unwrap().has_cover);
+    let art = phone.read_cover_art(path.clone()).unwrap().unwrap();
+    image::load_from_memory(&art).unwrap();
+    assert_eq!(phone.load_lyrics(path).unwrap().lines[0].text, "Moved");
+    drop(phone);
+    let db = sauce_db::SauceDb::open(settings(&new).db_path).unwrap();
+    let row = db.get_asset(&before.sauce_id).unwrap().unwrap();
+    assert_eq!(Path::new(&row.file_path), audio);
+    assert_eq!(row.lrc_path, track.lrc_path);
 }
 
 #[test]

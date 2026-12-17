@@ -6,8 +6,8 @@ struct CoverSignature {
     let onAccentText: Color
 
     static let neutral = CoverSignature(
-        accent: Ink.adaptive(dark: 0xE4E4E7, light: 0x18181B),
-        onAccentText: Ink.adaptive(dark: 0x111113, light: 0xF5F5F7)
+        accent: Ink.adaptive(dark: 0xF5F5F7, light: 0x18181B),
+        onAccentText: Ink.adaptive(dark: 0x111113, light: 0xFFFFFF)
     )
 }
 
@@ -18,7 +18,8 @@ struct CoverPalette {
     let left: Color
     let signature: CoverSignature
 
-    static let fallback = CoverPalette(top: .gray, right: .gray, bottom: .gray, left: .gray,
+    static let fallback = CoverPalette(top: Ink.rgb(0x38BDF8), right: Ink.rgb(0xF472B6),
+                                       bottom: Ink.rgb(0xC084FC), left: Ink.rgb(0x22D3EE),
                                        signature: .neutral)
 }
 

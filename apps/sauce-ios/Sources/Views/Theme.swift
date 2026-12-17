@@ -2,23 +2,35 @@ import SwiftUI
 import UIKit
 
 enum Ink {
-    static func adaptive(dark: Int, light: Int) -> Color {
+    static func rgb(_ value: Int) -> Color { adaptive(dark: value, light: value) }
+
+    static func adaptive(dark: Int, light: Int, darkAlpha: CGFloat = 1) -> Color {
         Color(uiColor: UIColor { traits in
             let value = traits.userInterfaceStyle == .dark ? dark : light
             return UIColor(red: CGFloat(value >> 16) / 255, green: CGFloat(value >> 8 & 255) / 255,
-                           blue: CGFloat(value & 255) / 255, alpha: 1)
+                           blue: CGFloat(value & 255) / 255, alpha: traits.userInterfaceStyle == .dark ? darkAlpha : 1)
         })
     }
 
     static let canvas = adaptive(dark: 0x0E0E10, light: 0xF4F4F7)
-    static let card = adaptive(dark: 0x141416, light: 0xFFFFFF)
-    static let recessed = adaptive(dark: 0x202024, light: 0xEAEAEF)
-    static let stroke = adaptive(dark: 0x2A2A30, light: 0xDADAE2)
-    static let primary = adaptive(dark: 0xF5F5F7, light: 0x111113)
-    static let secondary = adaptive(dark: 0xA1A1AA, light: 0x60606A)
+    static let chrome = adaptive(dark: 0x141416, light: 0xEAEAEF)
+    static let card = adaptive(dark: 0x18181C, light: 0xFFFFFF)
+    static let glass = adaptive(dark: 0x141418, light: 0xFFFFFF, darkAlpha: 0.72)
+    static let recessed = adaptive(dark: 0x202024, light: 0xEFEFF4)
+    static let stroke = adaptive(dark: 0xFFFFFF, light: 0xD8D8E0, darkAlpha: 0.08)
+    static let primary = adaptive(dark: 0xF5F5F7, light: 0x141416)
+    static let secondary = adaptive(dark: 0xA1A1AA, light: 0x52525B)
+    static let muted = adaptive(dark: 0x636369, light: 0x71717A)
+    static let active = rgb(0x22C55E)
 }
 
 extension View {
+    func studioGlass() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        return padding(16).background(Ink.glass, in: shape).background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Ink.stroke, lineWidth: 0.7).allowsHitTesting(false))
+    }
+
     func obsidianPanel(radius: CGFloat = 20) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return background(Ink.card, in: shape)
@@ -59,8 +71,8 @@ struct ScreenHeading: View {
         HStack {
             Text(title).font(.system(size: 36, weight: .bold)).tracking(-1.4)
             Spacer()
-            Text("sauce.").font(.system(size: 20, weight: .black, design: .rounded).italic())
-                .tracking(-1).foregroundStyle(Ink.secondary)
+            Image("SauceLogoCutout").resizable().scaledToFit()
+                .frame(width: 28, height: 28).accessibilityHidden(true)
             if title == "Sync" || title == "Library" {
                 Button { showSettings = true } label: {
                     Image(systemName: "gearshape").font(.body.weight(.medium))
@@ -86,19 +98,12 @@ struct Artwork: View {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
-                    ZStack {
-                        LinearGradient(colors: [Ink.recessed, Ink.canvas], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        ForEach(0..<6, id: \.self) { ring in
-                            Circle().stroke(Ink.secondary.opacity(0.13), lineWidth: 0.7)
-                                .scaleEffect(0.56 + CGFloat(ring) * 0.075)
-                        }
-                        Image(systemName: "waveform").resizable().scaledToFit()
-                            .scaleEffect(0.36).foregroundStyle(Ink.primary)
-                    }
+                    Image("SauceLogoCutout").resizable().scaledToFit().scaleEffect(0.84)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).background(.ultraThinMaterial)
                 }
             }
             .clipShape(shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.17), lineWidth: 1 / displayScale))
+            .overlay(shape.strokeBorder(image == nil ? .clear : Color.white.opacity(0.17), lineWidth: 1 / displayScale))
             .accessibilityHidden(true)
     }
 

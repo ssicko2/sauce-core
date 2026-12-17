@@ -44,7 +44,8 @@ struct LibraryView: View {
                 .padding(.horizontal, 20).padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Ink.canvas)
+            .clipped()
+            .background { Ink.canvas.ignoresSafeArea() }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: FfiPlaylist.self) { PlaylistDetail(playlist: $0) }
         }
@@ -143,7 +144,7 @@ struct Thumbnail: View {
 
     var body: some View {
         Artwork(image: image).frame(width: side, height: side)
-            .task(id: asset.sauceId + asset.blake3Hash) {
+            .task(id: [asset.sauceId, asset.filePath, asset.blake3Hash]) {
                 let loaded = await store.thumbnail(for: asset)
                 if !Task.isCancelled { image = loaded }
             }

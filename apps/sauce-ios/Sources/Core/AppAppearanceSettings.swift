@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum ThemeMode: String, CaseIterable {
     case dark, light, system
@@ -7,6 +8,18 @@ enum ThemeMode: String, CaseIterable {
         case .dark: return .dark
         case .light: return .light
         case .system: return nil
+        }
+    }
+}
+
+enum VinylStyle: String, CaseIterable {
+    case transparent, black, custom
+
+    var title: String {
+        switch self {
+        case .transparent: return "Transparent"
+        case .black: return "Classic Black"
+        case .custom: return "Custom Color"
         }
     }
 }
@@ -20,6 +33,26 @@ final class AppAppearanceSettings: ObservableObject {
         didSet { defaults.set(dynamicCoverAccent, forKey: "dynamicCoverAccent") }
     }
 
+    @Published var alwaysShowVinyl: Bool {
+        didSet { defaults.set(alwaysShowVinyl, forKey: "alwaysShowVinyl") }
+    }
+    @Published var vinylStyle: VinylStyle {
+        didSet { defaults.set(vinylStyle.rawValue, forKey: "vinylStyle") }
+    }
+    @Published var vinylCustomColorHex: String {
+        didSet { defaults.set(vinylCustomColorHex, forKey: "vinylCustomColorHex") }
+    }
+
+    var wax: Color {
+        get { Ink.rgb(Int(vinylCustomColorHex.dropFirst(), radix: 16) ?? 0x818CF8) }
+        set {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            guard UIColor(newValue).getRed(&r, green: &g, blue: &b, alpha: &a) else { return }
+            let bytes = [r, g, b].map { Int((min(1, max(0, $0)) * 255).rounded()) }
+            vinylCustomColorHex = String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2])
+        }
+    }
+
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -27,6 +60,9 @@ final class AppAppearanceSettings: ObservableObject {
         defaults.register(defaults: ["themeMode": "dark", "dynamicCoverAccent": true])
         themeMode = ThemeMode(rawValue: defaults.string(forKey: "themeMode") ?? "dark") ?? .dark
         dynamicCoverAccent = defaults.bool(forKey: "dynamicCoverAccent")
+        alwaysShowVinyl = defaults.bool(forKey: "alwaysShowVinyl")
+        vinylStyle = VinylStyle(rawValue: defaults.string(forKey: "vinylStyle") ?? "") ?? .transparent
+        vinylCustomColorHex = defaults.string(forKey: "vinylCustomColorHex") ?? "#818CF8"
     }
 }
 

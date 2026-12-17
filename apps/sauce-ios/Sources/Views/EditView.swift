@@ -106,7 +106,8 @@ struct EditView: View {
                 .disabled(locked)
                 .padding(.horizontal, 20).padding(.bottom, 28)
             }
-            .background(Ink.canvas)
+            .clipped()
+            .background { Ink.canvas.ignoresSafeArea() }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .top) {
                 if locked { ProgressView().padding(12).background(.regularMaterial, in: Circle()) }

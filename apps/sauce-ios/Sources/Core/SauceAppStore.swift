@@ -50,7 +50,14 @@ struct LibrarySnapshot {
 
 @MainActor
 final class PlaybackClock: ObservableObject {
-    @Published var snapshot: FfiPlaybackSnapshot?
+    private(set) var motion = PlatterMotion()
+    private(set) var sampledAt = ProcessInfo.processInfo.systemUptime
+    @Published var snapshot: FfiPlaybackSnapshot? {
+        didSet {
+            sampledAt = ProcessInfo.processInfo.systemUptime
+            motion.drive(tempo: snapshot?.timePitch.tempo ?? 1, playing: snapshot?.isPlaying == true, now: sampledAt)
+        }
+    }
 }
 
 enum LibraryAction {
@@ -81,6 +88,21 @@ final class SauceAppStore: ObservableObject {
     @Published private(set) var toast: String?
     @Published private(set) var shuffle = false
     @Published var repeatOne = false
+    @Published var mixMode = false
+    @Published private(set) var cachedStems: FfiStemPaths?
+    @Published private(set) var loadedStems: FfiStemPaths?
+    @Published private(set) var stemSplitState: StemSplitState = .idle
+    @Published private(set) var stemCacheSummary = StemCacheSummary()
+    @Published private(set) var splitTrackPath: String?
+    @Published private(set) var cancellingSplit = false
+    @Published private(set) var stemFilesBusy = false
+    @Published var stemShare: StemShare?
+    private var splitTask: Task<FfiStemPaths, Error>?
+    private var cacheRefresh: Task<Void, Never>?
+    @Published private(set) var exporting = false
+    @Published private(set) var exportProgress: Double?
+    @Published var bounce: MixBounce?
+    private var waveforms = [String: [Float]]()
 
     let clock = PlaybackClock()
     let sync = SyncController()
@@ -96,6 +118,7 @@ final class SauceAppStore: ObservableObject {
     private var reloadTask: Task<Void, Never>?
     private var starting = false
     private var playAfterLoad = false
+    private var beforeAudition: (dsp: FfiDspParams, speed: FfiTimePitchParams)?
 
     func start() async {
         guard !starting, !ready else { return }
@@ -105,6 +128,7 @@ final class SauceAppStore: ObservableObject {
         let name = UIDevice.current.name
         do {
             let (bridge, documents) = try await Task.detached(priority: .userInitiated) {
+                StemSplitterService.cleanInterruptedJobs()
                 let fm = FileManager.default
                 let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                          appropriateFor: nil, create: true)
@@ -118,6 +142,7 @@ final class SauceAppStore: ObservableObject {
                 return (try SauceCore(config: config), docs)
             }.value
             core = bridge
+            refreshStemCacheSummary()
             files = FilesBookmarkManager(documents: documents, core: bridge)
             let host = AudioHostEngine(core: bridge)
             host.onCommand = { [weak self] in self?.send($0) }
@@ -195,16 +220,33 @@ final class SauceAppStore: ObservableObject {
         queue = shuffle ? [start] + originalOrder.filter { $0 != start }.shuffled() : originalOrder
     }
 
-    private func load(_ asset: FfiSauceAsset) {
-        guard let core, loadingID == nil, savingID != asset.sauceId, !changingLibrary else { return }
+    func playExport(_ asset: FfiSauceAsset) {
+        originalOrder = assets.map(\.sauceId)
+        orderQueue(start: asset.sauceId)
+        load(asset, audition: true)
+    }
+
+    private func load(_ asset: FfiSauceAsset, audition: Bool = false) {
+        guard let core, loadingID == nil, savingID != asset.sauceId, !changingLibrary, !stemFilesBusy else { return }
         send(.pause)
         loadingID = asset.sauceId
         playAfterLoad = true
+        let auto = mixMode || UserDefaults.standard.bool(forKey: "autoLoadCachedStems")
+        if case .error = stemSplitState { stemSplitState = .idle }
         Task {
             do {
-                let (snapshot, words, track) = try await Task.detached(priority: .userInitiated) {
+                let (snapshot, words, track, cached, warning) = try await Task.detached(priority: .userInitiated) {
                     try FilesBookmarkManager.withScopedAccess(for: asset.filePath) {
-                        let loaded = try core.loadTrack(audioPath: asset.filePath, stemPaths: nil)
+                        let paths = MixFiles.stems(for: asset)
+                        let loaded: FfiPlaybackSnapshot
+                        var warning: String?
+                        do {
+                            loaded = try core.loadTrack(audioPath: asset.filePath, stemPaths: auto ? paths : nil)
+                        } catch {
+                            guard auto, paths != nil else { throw error }
+                            warning = "Playing original. Cached stems could not load. \(error.localizedDescription)"
+                            loaded = try core.loadTrack(audioPath: asset.filePath, stemPaths: nil)
+                        }
                         let text = try? core.loadLyrics(audioPath: asset.filePath)
                         // The smoke sender can supply just a filename. Fill missing
                         // Now Playing fields without creating a local revision.
@@ -214,12 +256,26 @@ final class SauceAppStore: ObservableObject {
                             track.artist = tags.artist
                             if track.album.isEmpty { track.album = tags.album }
                         }
-                        return (loaded, text, track)
+                        return (loaded, text, track, paths, warning)
                     }
                 }.value
                 current = track
+                cachedStems = cached
+                loadedStems = snapshot.stemMix.active ? cached : nil
+                if let warning { message = warning }
                 lyrics = words
-                clock.snapshot = snapshot
+                // The exported PCM already contains the effects and speed change.
+                // Audition it once at unity, then restore the listening session.
+                if audition {
+                    if beforeAudition == nil { beforeAudition = (snapshot.dsp, snapshot.timePitch) }
+                    core.resetDsp()
+                    core.setTimePitchParams(params: FfiTimePitchParams(pitchSemitones: 0, tempo: 1, vinylLink: false))
+                } else if let saved = beforeAudition {
+                    core.setDspParams(params: saved.dsp)
+                    core.setTimePitchParams(params: saved.speed)
+                    beforeAudition = nil
+                }
+                clock.snapshot = core.getPlaybackSnapshot()
                 audio?.setArtwork(nil)
                 loadingID = nil
                 if playAfterLoad { send(.play) } else { publishPlayback() }
@@ -294,7 +350,7 @@ final class SauceAppStore: ObservableObject {
         ticker = Task { [weak self] in
             var tick = 0
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(55)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(34)) } catch { return }
                 guard let self, let core = self.core else { return }
                 let state = core.getPlaybackSnapshot()
                 self.clock.snapshot = state
@@ -305,7 +361,7 @@ final class SauceAppStore: ObservableObject {
                     return
                 }
                 tick += 1
-                if tick % 18 == 0, let current = self.current {
+                if tick % 29 == 0, let current = self.current {
                     self.audio?.updateNowPlaying(current, snapshot: state)
                 }
             }
@@ -313,23 +369,35 @@ final class SauceAppStore: ObservableObject {
     }
 
     func editDSP(_ edit: (inout FfiDspParams) -> Void) {
-        guard let core, var params = clock.snapshot?.dsp else { return }
+        guard var params = getDspParams() else { return }
         edit(&params)
+        setDspParams(params)
+    }
+
+    func setDspParams(_ params: FfiDspParams) {
+        guard let core else { return }
         core.setDspParams(params: params)
         clock.snapshot = core.getPlaybackSnapshot()
     }
 
     func editSpeed(_ edit: (inout FfiTimePitchParams) -> Void) {
-        guard let core, var params = clock.snapshot?.timePitch else { return }
+        guard var params = getTimePitchParams() else { return }
         edit(&params)
+        setTimePitchParams(params)
+    }
+
+    func setTimePitchParams(_ params: FfiTimePitchParams) {
+        guard let core else { return }
         core.setTimePitchParams(params: params)
         publishPlayback()
     }
 
     func resetMix() {
-        guard let core else { return }
-        core.resetDsp()
+        guard let core, loadingID == nil else { return }
+        resetDspParams()
         core.setTimePitchParams(params: FfiTimePitchParams(pitchSemitones: 0, tempo: 1, vinylLink: false))
+        resetRegionParams()
+        resetStemMixParams()
         publishPlayback()
     }
 
@@ -408,6 +476,8 @@ extension SauceAppStore {
             if current?.sauceId == id {
                 send(.pause)
                 current = nil
+                cachedStems = nil
+                loadedStems = nil
                 cover = nil
                 lyrics = nil
                 palette = .fallback
@@ -507,5 +577,292 @@ extension SauceAppStore {
             try core.fetchLyricsCandidates(title: title, artist: artist.isEmpty ? nil : artist,
                                             durationSecs: duration > 0 ? duration : nil)
         }.value
+    }
+}
+
+// The playback snapshot is the single source of truth for clamped DSP values.
+extension SauceAppStore {
+    var outputRate: Double {
+        guard let rate = audio?.sourceRate, rate > 0 else { return 48_000 }
+        return rate
+    }
+    var stemsLoaded: Bool { loadedStems != nil }
+    func getDspParams() -> FfiDspParams? { clock.snapshot?.dsp }
+    func getTimePitchParams() -> FfiTimePitchParams? { clock.snapshot?.timePitch }
+    func getRegionParams() -> FfiRegionParams? { clock.snapshot?.region }
+
+    func resetDspParams() {
+        guard let core else { return }
+        core.resetDsp()
+        clock.snapshot = core.getPlaybackSnapshot()
+    }
+
+    func setRegionParams(_ region: FfiRegionParams) {
+        guard let core, loadingID == nil else { return }
+        do {
+            try core.setRegionParams(params: region)
+            clock.snapshot = core.getPlaybackSnapshot()
+        } catch { message = error.localizedDescription }
+    }
+
+    func resetRegionParams() {
+        setRegionParams(FfiRegionParams(trimStartSecs: 0, trimEndSecs: 0,
+                                        loopEnabled: false, loopStartSecs: 0, loopEndSecs: 0))
+    }
+
+    func getTrackWaveform(_ track: FfiSauceAsset) async throws -> [Float] {
+        let key = track.blake3Hash
+        if let hit = waveforms[key] { return hit }
+        guard let core else { throw FfiError.AssetMissing(sauceId: track.sauceId) }
+        let peaks = try await Task.detached(priority: .utility) {
+            try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                try core.extractWaveform(audioPath: track.filePath, bins: 180)
+            }
+        }.value
+        if waveforms.count >= 64, let first = waveforms.keys.first { waveforms.removeValue(forKey: first) }
+        waveforms[key] = peaks
+        return peaks
+    }
+
+    func setStemMixParams(_ change: (inout FfiStemMixParams) -> Void) {
+        guard let core, stemsLoaded, loadingID == nil, var mix = clock.snapshot?.stemMix else { return }
+        change(&mix)
+        do {
+            try core.setStemMixParams(params: mix)
+            clock.snapshot = core.getPlaybackSnapshot()
+        } catch { message = error.localizedDescription }
+    }
+
+    func resetStemMixParams() {
+        let strip = FfiStemStrip(gain: 1, mute: false, solo: false)
+        setStemMixParams {
+            $0 = FfiStemMixParams(active: true, vocals: strip, drums: strip, bass: strip, other: strip)
+        }
+    }
+
+    func loadTrackStems() {
+        if !stemFilesBusy, let paths = cachedStems { replaceStems(paths) }
+    }
+
+    func importStems(from folder: URL, for track: FfiSauceAsset) async {
+        guard splitTask == nil, !stemFilesBusy else { return }
+        stemFilesBusy = true
+        defer { stemFilesBusy = false; refreshStemCacheSummary() }
+        do {
+            let paths = try await Task.detached(priority: .userInitiated) {
+                try MixFiles.importStems(from: folder, for: track)
+            }.value
+            guard current?.sauceId == track.sauceId, current?.blake3Hash == track.blake3Hash else { return }
+            cachedStems = paths
+            replaceStems(paths, freshImport: true)
+        } catch { message = error.localizedDescription }
+    }
+
+    func clearTrackStems() { replaceStems(nil) }
+
+    // UniFFI attaches files during loadTrack. A/B switching uses the live
+    // stem mixer instead, so comparing the original never decodes again.
+    private func replaceStems(_ paths: FfiStemPaths?, freshImport: Bool = false) {
+        guard let core, let track = current, let state = clock.snapshot, let region = getRegionParams(),
+              loadingID == nil, savingID == nil, !changingLibrary else { return }
+        let resume = playing
+        let attachLive = resume && paths != nil
+        if !attachLive { send(.pause) }
+        playAfterLoad = resume
+        loadingID = track.sauceId
+        Task {
+            defer {
+                loadingID = nil
+                if playAfterLoad && !core.getPlaybackSnapshot().isPlaying { send(.play) }
+                else { publishPlayback() }
+            }
+            do {
+                do {
+                    let loaded = try await Task.detached(priority: .userInitiated) {
+                        try FilesBookmarkManager.withScopedAccess(for: track.filePath) {
+                            try core.loadTrack(audioPath: track.filePath, stemPaths: paths)
+                        }
+                    }.value
+                    loadedStems = paths
+                    if attachLive && loaded.isPlaying { return }
+                } catch {
+                    if freshImport, let paths {
+                        await Task.detached { MixFiles.discardFailedImport(paths, for: track) }.value
+                        cachedStems = nil
+                        refreshStemCacheSummary()
+                    }
+                    throw error
+                }
+                try core.setRegionParams(params: region)
+                try core.seek(positionSecs: attachLive ? (clock.snapshot?.positionSecs ?? state.positionSecs) : state.positionSecs)
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    func exportMix() {
+        guard let core, let track = current, let state = clock.snapshot,
+              !exporting, !stemFilesBusy, loadingID == nil, savingID == nil else { return }
+        guard assets.first(where: { $0.sauceId == track.sauceId })?.blake3Hash == track.blake3Hash else {
+            message = "Load the updated track before exporting."
+            return
+        }
+        let stems = state.stemMix.active ? loadedStems : nil
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(".bounce-\(UUID().uuidString)", isDirectory: true)
+        let request = FfiExportRequest(audioPath: track.filePath,
+            outputPath: folder.appendingPathComponent("mix.wav").path, stemPaths: stems,
+            dsp: state.dsp, timePitch: state.timePitch, region: state.region, stemMix: state.stemMix)
+        let end = state.region.trimEndSecs == 0 ? state.durationSecs : state.region.trimEndSecs
+        let seconds = (end - state.region.trimStartSecs) / Double(state.timePitch.tempo)
+        exporting = true
+        exportProgress = nil
+        Task {
+            let poll = Task {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+                    let fraction = await Task.detached(priority: .utility) {
+                        MixFiles.progress(in: folder, seconds: seconds)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    if let fraction { exportProgress = fraction }
+                }
+            }
+            defer {
+                poll.cancel()
+                exporting = false
+                exportProgress = nil
+            }
+            do {
+                let exported = try await Task.detached(priority: .userInitiated) {
+                    try MixFiles.render(request, track: track, core: core)
+                }.value
+                reloadLibrary()
+                await reloadTask?.value
+                bounce = MixBounce(asset: exported)
+            } catch { message = error.localizedDescription }
+        }
+    }
+}
+
+struct StemShare: Identifiable {
+    let id = UUID()
+    let files: [URL]
+}
+
+extension SauceAppStore {
+    var canManageStems: Bool {
+        splitTrackPath == nil && !stemFilesBusy && loadingID == nil && !exporting && savingID == nil && !changingLibrary
+    }
+
+    func refreshStemCacheSummary() {
+        cacheRefresh?.cancel()
+        cacheRefresh = Task {
+            do {
+                let summary = try await Task.detached(priority: .utility) { try StemSplitterService.summary() }.value
+                if !Task.isCancelled { stemCacheSummary = summary }
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+            }
+        }
+    }
+
+    func startStemSplitForCurrentTrack() {
+        guard let track = current, let core, canManageStems else { return }
+        guard assets.first(where: { $0.sauceId == track.sauceId })?.blake3Hash == track.blake3Hash else {
+            message = "Reload the updated track before splitting."
+            return
+        }
+        if cachedStems != nil { loadTrackStems(); return }
+        splitTrackPath = track.filePath
+        stemSplitState = stemCacheSummary.modelDownloaded ? .decoding :
+            .downloadingModel(progress: 0, downloadedMB: 0, totalMB: Double(StemSplitterService.modelBytes) / 1e6)
+        let previousIdle = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        let (updates, sink) = AsyncStream<StemSplitState>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let job = Task.detached(priority: .utility) {
+            defer { sink.finish() }
+            return try await StemSplitterService.split(track, core: core) { state in
+                sink.yield(state)
+            }
+        }
+        splitTask = job
+        Task {
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = previousIdle
+                splitTask = nil
+                splitTrackPath = nil
+                cancellingSplit = false
+                refreshStemCacheSummary()
+            }
+            for await state in updates {
+                if case .decoding = state { refreshStemCacheSummary() }
+                stemSplitState = state
+            }
+            do {
+                let paths = try await job.value
+                stemSplitState = .idle
+                // A long split may finish after a skip, remote update or metadata edit.
+                guard current?.sauceId == track.sauceId, current?.blake3Hash == track.blake3Hash,
+                      loadingID == nil else {
+                    showToast("Stems saved for \(track.displayTitle)")
+                    return
+                }
+                cachedStems = paths
+                loadTrackStems()
+            } catch {
+                if job.isCancelled || error is CancellationError {
+                    stemSplitState = .idle
+                    showToast("Split cancelled")
+                } else {
+                    stemSplitState = .error(message: error.localizedDescription)
+                    if current?.filePath != track.filePath { message = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    func cancelStemSplit() {
+        guard let splitTask else { return }
+        cancellingSplit = true
+        splitTask.cancel()
+    }
+
+    func saveCurrentStemsToExports() {
+        guard !stemFilesBusy, let core, let track = current, let paths = loadedStems else { return }
+        stemFilesBusy = true
+        Task {
+            defer { stemFilesBusy = false }
+            do {
+                let urls = try await Task.detached(priority: .userInitiated) {
+                    try MixFiles.saveStems(paths, track: track, core: core)
+                }.value
+                stemShare = StemShare(files: urls)
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    func clearStemCache() { removeStemFiles(model: false) }
+    func deleteStemModel() { removeStemFiles(model: true) }
+
+    private func removeStemFiles(model: Bool) {
+        guard canManageStems else { return }
+        stemFilesBusy = true
+        let track = current
+        let unload = loadedStems.map { URL(fileURLWithPath: $0.vocals).deletingLastPathComponent()
+            .deletingLastPathComponent().standardizedFileURL == StemSplitterService.cacheRoot.standardizedFileURL } ?? false
+        Task {
+            defer { stemFilesBusy = false; refreshStemCacheSummary() }
+            do {
+                try await Task.detached(priority: .utility) {
+                    if model { try StemSplitterService.deleteModel() }
+                    else { try StemSplitterService.clearCache() }
+                }.value
+            } catch { message = error.localizedDescription }
+            if !model, let track, current?.sauceId == track.sauceId {
+                let remaining = await Task.detached(priority: .utility) { MixFiles.stems(for: track) }.value
+                cachedStems = remaining
+                if unload && loadedStems != remaining { clearTrackStems() }
+            }
+        }
     }
 }

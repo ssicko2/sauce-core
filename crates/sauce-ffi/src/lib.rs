@@ -122,7 +122,12 @@ impl SauceCore {
             SyncConfig::new(config.device_name, config.sync_role.into(), config.sync_dir);
         settings.network = network;
         settings.storage_key = Some(key);
-        let db = Arc::new(Mutex::new(SauceDb::open(config.db_path)?));
+        let path = std::path::Path::new(&config.db_path);
+        let mut db = SauceDb::open(path)?;
+        if let Some(support) = path.parent() {
+            db.relocate_asset_paths(&settings.sync_dir, support)?;
+        }
+        let db = Arc::new(Mutex::new(db));
         Ok(Arc::new(Self {
             audio: audio_rt::Registration::new(),
             sync: sync::Service::new(settings)?,

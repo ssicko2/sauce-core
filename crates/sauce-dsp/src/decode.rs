@@ -7,6 +7,16 @@ use symphonia::core::{
 
 /// Always count real decoded frames, even for containers with estimated durations.
 pub(crate) fn scan(path: &Path, mut on_frame: impl FnMut(&[f32])) -> Result<(u32, usize)> {
+    scan_with_rate(path, |_, frame| {
+        on_frame(frame);
+        Ok(())
+    })
+}
+
+pub(crate) fn scan_with_rate(
+    path: &Path,
+    mut on_frame: impl FnMut(u32, &[f32]) -> Result<()>,
+) -> Result<(u32, usize)> {
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|v| v.to_str()) {
         hint.with_extension(ext);
@@ -65,7 +75,7 @@ pub(crate) fn scan(path: &Path, mut on_frame: impl FnMut(&[f32])) -> Result<(u32
                     *s = 0.;
                 }
             }
-            on_frame(frame);
+            on_frame(rate, frame)?;
             count += 1;
         }
     }
@@ -107,15 +117,37 @@ pub(crate) struct Track {
 
 impl Track {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::decode(path, None)
+    }
+
+    pub fn stem(path: &Path, rate: u32) -> Result<Self> {
+        Self::decode(path, Some(rate))
+    }
+
+    fn decode(path: &Path, target: Option<u32>) -> Result<Self> {
         let mut blocks = Vec::new();
         let mut block = Vec::with_capacity(BLOCK);
-        let (rate, len) = scan(path, |f| {
-            block.push([f[0], *f.get(1).unwrap_or(&f[0])]);
+        let mut push = |frame: Frame| {
+            block.push(frame);
             if block.len() == BLOCK {
                 blocks.push(Samples::pack(&block));
                 block.clear();
             }
-        })?;
+        };
+        let (rate, len) = if let Some(rate) = target {
+            let len = crate::stem_source::convert(path, rate, |frame, resampled| {
+                // Preserve compact storage when converting PCM16 stems off the audio thread.
+                push(if resampled {
+                    frame.map(|v| f32::from((v * 32768.).round() as i16) / 32768.)
+                } else {
+                    frame
+                });
+                Ok(())
+            })?;
+            (rate, len)
+        } else {
+            scan(path, |f| push([f[0], *f.get(1).unwrap_or(&f[0])]))?
+        };
         if !block.is_empty() {
             blocks.push(Samples::pack(&block));
         }

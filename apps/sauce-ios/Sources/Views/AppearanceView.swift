@@ -4,40 +4,107 @@ struct AppearanceView: View {
     @EnvironmentObject private var settings: AppAppearanceSettings
     @EnvironmentObject private var store: SauceAppStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.signature) private var signature
+    @State private var confirmClear = false
+    @State private var confirmDelete = false
+    private let colors = ["#818CF8", "#22D3EE", "#F472B6", "#FB7185", "#FACC15", "#22C55E"]
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(spacing: 14) {
-                    Artwork(image: store.cover).frame(width: 72, height: 72)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("APPEARANCE").smallLabel()
-                        Text(store.current?.displayTitle ?? "sauce.").font(.headline).lineLimit(1)
-                    }
-                    Spacer()
-                    Image(systemName: "play.fill").foregroundStyle(signature.onAccentText)
-                        .frame(width: 44, height: 44).background(signature.accent, in: Circle())
-                }
-                Picker("Appearance", selection: $settings.themeMode) {
-                    ForEach(ThemeMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue.capitalized).tag(mode)
-                    }
-                }.pickerStyle(.segmented)
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Dynamic cover accent", isOn: $settings.dynamicCoverAccent)
-                        .font(.headline)
-                    Text("Use the playing track’s artwork for buttons and highlights. Switch off for a monochrome finish.")
-                        .font(.subheadline).foregroundStyle(Ink.secondary)
-                }.padding(18).obsidianPanel()
-                Spacer()
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Label("Appearance", systemImage: "circle.lefthalf.filled").font(.headline)
+                        Picker("Appearance", selection: $settings.themeMode) {
+                            ForEach(ThemeMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue.capitalized).tag(mode)
+                            }
+                        }.pickerStyle(.segmented)
+                        Toggle("Dynamic Cover Accent", isOn: $settings.dynamicCoverAccent)
+                        Text("Adapts to cover art • Off = Crisp White + Multicolor Glow")
+                            .font(.caption).foregroundStyle(Ink.secondary)
+                    }.studioGlass()
+                    VStack(alignment: .leading, spacing: 14) {
+                        Label("Vinyl Deck", systemImage: "record.circle").font(.headline)
+                        VinylDiscView().frame(width: 156, height: 156)
+                            .background { EdgeBacklight() }
+                            .frame(maxWidth: .infinity)
+                            .allowsHitTesting(false)
+                        Toggle("Always Show Vinyl", isOn: $settings.alwaysShowVinyl)
+                        Divider()
+                        Picker("Vinyl Finish", selection: $settings.vinylStyle) {
+                            ForEach(VinylStyle.allCases, id: \.self) { style in
+                                Text(style.title).tag(style)
+                            }
+                        }.pickerStyle(.menu)
+                        if settings.vinylStyle == .custom {
+                            ColorPicker("Wax · \(settings.vinylCustomColorHex)", selection: $settings.wax,
+                                        supportsOpacity: false).font(.subheadline.monospaced())
+                            HStack {
+                                ForEach(colors, id: \.self) { hex in
+                                    Button { settings.vinylCustomColorHex = hex } label: {
+                                        Circle().fill(Ink.rgb(Int(hex.dropFirst(), radix: 16) ?? 0))
+                                            .frame(width: 29, height: 29).padding(3)
+                                            .overlay(Circle().strokeBorder(settings.vinylCustomColorHex == hex
+                                                ? Ink.primary : .clear, lineWidth: 1.5))
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.plain).accessibilityLabel("Wax color \(hex)")
+                                }
+                            }
+                        }
+                    }.studioGlass()
+                    stemSettings
+                }.padding(18)
             }
-            .padding(22).background(Ink.canvas)
-            .navigationTitle("Appearance & App Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .background(Ink.canvas)
+            .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .preferredColorScheme(settings.themeMode.scheme)
+        .onAppear { store.refreshStemCacheSummary() }
+    }
+
+    private var stemSettings: some View {
+        let summary = store.stemCacheSummary
+        let count = summary.cachedTrackCount
+        let modelMB = Int((Double(summary.modelBytes) / 1e6).rounded())
+        let cacheMB = String(format: "%.1f", Double(summary.cachedStemsBytes) / 1e6)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("AI Stem Splitter", systemImage: "waveform.badge.plus").font(.headline)
+                Spacer()
+                Badge(text: "ON DEVICE")
+            }
+            if store.splitTrackPath != nil { StemProgressCard() }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("HTDemucs").font(.subheadline.bold())
+                Text(summary.modelDownloaded ? "Downloaded • \(modelMB) MB" : "Not downloaded (166 MB on first split)")
+                    .font(.footnote).foregroundStyle(Ink.secondary)
+                if summary.modelBytes > 0 {
+                    Button("Delete Model", role: .destructive) { confirmDelete = true }
+                        .disabled(!store.canManageStems)
+                        .confirmationDialog("Delete the HTDemucs model?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                            Button("Delete Model", role: .destructive) { store.deleteStemModel() }
+                        } message: { Text("Your stems will stay available. The next split downloads the model again.") }
+                }
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Cached stems").font(.subheadline.bold())
+                Text("\(count) \(count == 1 ? "track" : "tracks") • \(cacheMB) MB")
+                    .font(.footnote.monospacedDigit()).foregroundStyle(Ink.secondary)
+                Button("Clear Stem Cache", role: .destructive) { confirmClear = true }
+                    .disabled(!store.canManageStems || count == 0)
+                    .alert("Clear cached stems?", isPresented: $confirmClear) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Clear Stem Cache", role: .destructive) { store.clearStemCache() }
+                    } message: {
+                        Text("Removes on-device splits and cached copies of imported stems. Original folders, synced files and exports stay on your phone.")
+                    }
+            }
+        }
+        .font(.subheadline)
+        .studioGlass()
     }
 }

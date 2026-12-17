@@ -119,6 +119,24 @@ impl Iterator for Segment {
     }
 }
 
+/// Prepare the files without holding a live player's control lock.
+pub struct PreparedStems([Track; 4]);
+
+impl PreparedStems {
+    pub fn open<P: AsRef<Path>>(paths: [P; 4], rate: u32) -> Result<Self> {
+        if !(8000..=384000).contains(&rate) {
+            return Err(Invalid("Invalid stem sample rate"));
+        }
+        let [vocals, drums, bass, other] = paths;
+        let load = |p: P| Track::stem(p.as_ref(), rate);
+        let stems = [load(vocals)?, load(drums)?, load(bass)?, load(other)?];
+        if stems.iter().any(|s| s.len != stems[0].len) {
+            return Err(Invalid("Stems must share a duration"));
+        }
+        Ok(Self(stems))
+    }
+}
+
 /// Owns decoded stereo PCM. Opening and stem attachment do file I/O. Pulls
 /// use only resident samples and a bounded processing history.
 pub struct AudioRenderEngine {
@@ -289,22 +307,14 @@ impl AudioRenderEngine {
         Ok(())
     }
 
-    /// Attach source-rate files in vocals, drums, bass, other order.
+    /// Align stems to the source clock off-thread, in vocals, drums, bass, other order.
     pub fn attach_stems<P: AsRef<Path>>(&mut self, paths: [P; 4]) -> Result<()> {
-        let [vocals, drums, bass, other] = paths;
-        let stems = [
-            Track::open(vocals.as_ref())?,
-            Track::open(drums.as_ref())?,
-            Track::open(bass.as_ref())?,
-            Track::open(other.as_ref())?,
-        ];
-        if stems
-            .iter()
-            .any(|s| s.rate != self.source_rate() || s.len != stems[0].len)
-        {
-            return Err(Invalid(
-                "Stems must share a length and match the source sample rate",
-            ));
+        self.attach_prepared(PreparedStems::open(paths, self.source_rate())?)
+    }
+
+    pub fn attach_prepared(&mut self, PreparedStems(stems): PreparedStems) -> Result<()> {
+        if stems[0].rate != self.source_rate() {
+            return Err(Invalid("Stems prepared for a different source clock"));
         }
         let levels = Levels::new(
             self.source_rate(),
@@ -317,7 +327,10 @@ impl AudioRenderEngine {
         let input = self.processor.input_mut();
         input.stems = Some(stems);
         input.levels = levels;
-        self.reposition(self.cursor());
+        // Keep already-rendered lookahead and crossfade from dry on the next pull.
+        if !self.playing {
+            self.reposition(self.cursor());
+        }
         Ok(())
     }
     pub fn set_stem_mix(&mut self, mix: StemMixParams) -> Result<()> {

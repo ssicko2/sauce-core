@@ -42,9 +42,13 @@ xcodebuild -create-xcframework -library "$library" -headers "$headers" -output "
 mkdir -p "$app/Sources/Generated"
 cp "$bindings/sauce_ffi.swift" "$app/Sources/Generated/sauce_ffi.swift"
 
-# Fail early if the device slice, module names or Swift API drift.
+# Check the device bridge before XcodeGen. Xcode resolves the ONNX Runtime
+# package and type-checks the complete app during the subsequent build.
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 \
   -target arm64-apple-ios17.0 -sdk "$sdk" -module-name SauceApp \
   -I "$framework/ios-arm64/Headers" \
-  "$app"/Sources/*.swift "$app"/Sources/{Core,Generated,Views}/*.swift
+  "$app"/Sources/Generated/*.swift
+xcrun --sdk iphoneos swiftc -frontend -parse -swift-version 5 \
+  -target arm64-apple-ios17.0 -sdk "$sdk" \
+  "$app"/Sources/*.swift "$app"/Sources/{Core,Views}/*.swift
