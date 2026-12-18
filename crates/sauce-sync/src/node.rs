@@ -25,7 +25,7 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-const CONNECT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Network {
@@ -53,6 +53,19 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
+    /// Resolve the persisted device ID without binding a socket or enabling sync.
+    pub fn local_endpoint_id(&self, db: &mut sauce_db::SauceDb) -> Result<String> {
+        let enabled = db
+            .app_value("sync_enabled")?
+            .map_or(self.sync_enabled, |v| v == "true");
+        Ok(
+            Identity::load(db, &self.device_name, enabled, self.storage_key.clone())?
+                .secret
+                .public()
+                .to_string(),
+        )
+    }
+
     pub fn new(name: impl Into<String>, role: Role, sync_dir: impl Into<PathBuf>) -> Self {
         Self {
             device_name: name.into(),
@@ -91,7 +104,7 @@ pub(crate) struct Inner {
 }
 
 pub struct SyncNode {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 impl SyncNode {
@@ -119,7 +132,7 @@ impl SyncNode {
             .build();
         let endpoint = builder
             .secret_key(identity.secret)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), crate::COLLAB_ALPN.to_vec()])
             .transport_config(transport)
             .bind()
             .await
@@ -170,7 +183,11 @@ impl SyncNode {
         self.inner.enabled.load(Ordering::Acquire)
     }
     pub fn create_pairing_ticket(&self) -> Result<String> {
-        self.inner.ticket()
+        self.inner.ticket(false)
+    }
+    /// Account-only capability. Keep private to the owner's devices.
+    pub fn account_pairing_ticket(&self) -> Result<String> {
+        self.inner.ticket(true)
     }
     pub async fn pair_with_ticket(&self, ticket: &str) -> Result<PairedPeer> {
         let result = timeout(CONNECT, self.inner.redeem(ticket))
@@ -178,7 +195,7 @@ impl SyncNode {
             .map_err(|_| SyncError::Timeout)?;
         match result {
             Ok((session, peer)) => {
-                self.inner.attach(session)?;
+                self.inner.attach(session, true)?;
                 Ok(peer)
             }
             Err(e) => {
@@ -196,6 +213,7 @@ impl SyncNode {
             .parse()
             .map_err(|_| SyncError::Invalid("endpoint ID"))?;
         lock(&self.inner.db)?.remove_peer(&id.to_string())?;
+        lock(&self.inner.invitations)?.retain(|_, inv| !inv.account);
         if let Some(sessions) = lock(&self.inner.sessions)?.remove(&id) {
             for session in sessions {
                 session.conn.close(0u32.into(), b"unpaired");
@@ -327,20 +345,31 @@ impl Inner {
             let node = self.clone();
             self.spawn(async move {
                 let _permit = permit;
-                let result = timeout(CONNECT, async {
-                    let conn = incoming.await.map_err(network)?;
-                    node.accept_session(conn).await
-                })
-                .await
-                .unwrap_or(Err(SyncError::Timeout));
-                if let Err(e) = result.and_then(|s| node.attach(s)) {
+                let result = async {
+                    let conn = timeout(CONNECT, incoming)
+                        .await
+                        .map_err(|_| SyncError::Timeout)?
+                        .map_err(network)?;
+                    match conn.alpn() {
+                        crate::COLLAB_ALPN => crate::collab::serve(&node, conn).await,
+                        ALPN => {
+                            let session = timeout(CONNECT, node.accept_session(conn))
+                                .await
+                                .map_err(|_| SyncError::Timeout)??;
+                            node.attach(session, false)
+                        }
+                        _ => Err(SyncError::Unauthorized),
+                    }
+                }
+                .await;
+                if let Err(e) = result {
                     node.error(&e);
                 }
             });
         }
     }
 
-    fn attach(self: &Arc<Self>, session: Session) -> Result<()> {
+    fn attach(self: &Arc<Self>, session: Session, pairing_dial: bool) -> Result<()> {
         session.check(self)?;
         let id = session.conn.remote_id();
         {
@@ -349,6 +378,20 @@ impl Inner {
             // Both peers can dial at once. Track every live session so disabling
             // sync closes both directions without losing an in-flight stream.
             let list = sessions.entry(id).or_default();
+            // Refreshing a ticket has already authenticated the new hints.
+            // Keep an existing connection (and active transfers) if possible.
+            // Only the dialer retires a redundant refresh connection.
+            if pairing_dial
+                && list
+                    .iter()
+                    .any(|s| s.same_credential(&session) && s.conn.close_reason().is_none())
+            {
+                session.conn.close(0u32.into(), b"addresses refreshed");
+                return Ok(());
+            }
+            for old in list.iter().filter(|s| !s.same_credential(&session)) {
+                old.conn.close(0u32.into(), b"credential replaced");
+            }
             if list.is_empty() {
                 self.emit(SyncEvent::PeerConnected {
                     peer_endpoint_id: id.to_string(),
@@ -417,7 +460,7 @@ impl Inner {
         let session = timeout(CONNECT, self.dial(target.endpoint_addr, &peer))
             .await
             .map_err(|_| SyncError::Timeout)??;
-        self.attach(session.clone())?;
+        self.attach(session.clone(), false)?;
         Ok(session)
     }
 

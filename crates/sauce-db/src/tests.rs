@@ -101,8 +101,8 @@ fn reopens_and_rejects_future_schemas() -> Result<()> {
     let a = SauceDb::open(&path)?.upsert_asset(&SauceAsset::new("a", "b"))?;
     let db = SauceDb::open(&path)?;
     assert_eq!(db.list_assets()?, vec![a]);
-    db.conn.pragma_update(None, "user_version", 4)?;
-    assert!(matches!(SauceDb::open(path), Err(DbError::Schema(4))));
+    db.conn.pragma_update(None, "user_version", 5)?;
+    assert!(matches!(SauceDb::open(path), Err(DbError::Schema(5))));
     Ok(())
 }
 
@@ -170,6 +170,42 @@ fn v2_migration_keeps_paired_peers_and_playlist_membership() -> Result<()> {
     asset.lrc_blake3 = Some("lyrics".into());
     let saved = db.upsert_asset(&asset)?;
     assert_eq!(db.get_asset(&id)?, Some(saved));
+    Ok(())
+}
+
+#[test]
+fn v3_upgrade_preserves_playlist_and_peer_progress_on_enrollment_refresh() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("v3.db");
+    let conn = Connection::open(&path)?;
+    conn.execute_batch(include_str!("schema.sql"))?;
+    conn.execute_batch(include_str!("sync_v2.sql"))?;
+    conn.execute_batch(include_str!("library_v3.sql"))?;
+    let mut old = SauceDb { conn };
+    let asset = old.upsert_asset(&SauceAsset::new("one.wav", "hash"))?;
+    let playlist = old.create_playlist("Beats")?;
+    old.set_playlist_member(&playlist.playlist_id, &asset.sauce_id, true)?;
+    old.conn.execute_batch("INSERT INTO sync_peers
+        (peer_endpoint_id,device_name,role,pair_secret,last_addr_json,last_seen_at,auto_sync,last_sync_at,sync_cursor)
+        VALUES ('phone','Phone','Receiver','sealed','{}',12,0,42,'progress')")?;
+    drop(old);
+    let db = SauceDb::open(&path)?;
+    assert_eq!(db.list_playlist_assets(&playlist.playlist_id)?, [asset]);
+    assert!(db.list_collab_drops()?.is_empty());
+    let mut peer = db.paired_peer("phone")?.unwrap();
+    peer.last_addr_json = "new relay".into();
+    peer.auto_sync = true;
+    db.save_peer(&peer)?;
+    assert_eq!(db.paired_peers()?.len(), 1);
+    let refreshed = db.paired_peer("phone")?.unwrap();
+    assert!(!refreshed.auto_sync);
+    assert_eq!(refreshed.last_addr_json, "new relay");
+    let progress: (i64, String) =
+        db.conn
+            .query_row("SELECT last_sync_at,sync_cursor FROM sync_peers", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+    assert_eq!(progress, (42, "progress".into()));
     Ok(())
 }
 

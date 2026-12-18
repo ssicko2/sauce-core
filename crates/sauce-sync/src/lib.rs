@@ -1,5 +1,6 @@
 //! Authenticated direct library replication over iroh QUIC.
 mod auth;
+mod collab;
 pub mod discovery;
 mod identity;
 mod install;
@@ -12,6 +13,7 @@ use sauce_db::SauceDb;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub use collab::{set_collab_peer, CollabSyncResult, COLLAB_ALPN};
 pub use discovery::{DirectPairingProvider, DiscoveryProvider, LocalPresence, PeerTarget};
 pub use iroh::EndpointAddr;
 pub use manifest::{StemManifestItem, SyncManifestItem};

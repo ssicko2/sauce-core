@@ -25,12 +25,14 @@ macro_rules! bridge_enum {
 }
 
 pub mod audio_rt;
+mod collab;
 mod edit;
 mod library;
 mod playback;
 mod sync;
 
 pub use audio_rt::{sauce_rt_is_playing, sauce_rt_render_interleaved};
+pub use collab::*;
 pub use edit::*;
 pub use library::*;
 pub use playback::*;

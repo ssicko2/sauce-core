@@ -31,6 +31,7 @@ struct EditorData {
 
 struct LibrarySnapshot {
     let tracks: [FfiSauceAsset]
+    let shared: [SharedCollection]
     let lists: [FfiPlaylist]
     let members: [String: [String]]
 
@@ -44,7 +45,10 @@ struct LibrarySnapshot {
         for list in lists {
             members[list.playlistId] = try core.listPlaylistAssets(playlistId: list.playlistId).map(\.sauceId)
         }
-        return Self(tracks: tracks, lists: lists, members: members)
+        let shared = try core.listCollabDrops().filter { $0.direction == "incoming" }.map { drop in
+            SharedCollection(drop: drop, tracks: try core.listDropTracks(dropId: drop.dropId))
+        }
+        return Self(tracks: tracks, shared: shared, lists: lists, members: members)
     }
 }
 
@@ -73,6 +77,9 @@ final class SauceAppStore: ObservableObject {
     @Published private(set) var ready = false
     @Published private(set) var startupError: String?
     @Published private(set) var assets = [FfiSauceAsset]()
+    @Published private(set) var sharedCollections = [SharedCollection]()
+    private(set) var sharedIDs = Set<String>()
+    var personalAssets: [FfiSauceAsset] { assets.filter { !sharedIDs.contains($0.sauceId) } }
     @Published private(set) var scanning = false
     @Published private(set) var loadingID: String?
     @Published private(set) var current: FfiSauceAsset?
@@ -108,6 +115,7 @@ final class SauceAppStore: ObservableObject {
 
     let clock = PlaybackClock()
     let sync = SyncController()
+    let account = AccountSyncController()
     private let covers = CoverCache()
     private let palettes = CoverPaletteExtractor()
     private var queue = [String]()
@@ -151,7 +159,10 @@ final class SauceAppStore: ObservableObject {
             host.onError = { [weak self] in self?.message = $0.localizedDescription }
             audio = host
             clock.snapshot = bridge.getPlaybackSnapshot()
-            sync.attach(bridge) { [weak self] in self?.reloadLibrary() }
+            Task {
+                await sync.attach(bridge) { [weak self] in self?.reloadLibrary() }
+                await account.attach(bridge, sync: sync) { [weak self] in self?.reloadLibrary() }
+            }
             ready = true
             reloadLibrary()
             updateLibrary(.refresh)
@@ -201,6 +212,8 @@ final class SauceAppStore: ObservableObject {
     }
 
     private func apply(_ snapshot: LibrarySnapshot) {
+        sharedCollections = snapshot.shared
+        sharedIDs = Set(snapshot.shared.flatMap { $0.tracks.map(\.sauceId) })
         assets = snapshot.tracks
         playlists = snapshot.lists
         members = snapshot.members
@@ -208,7 +221,8 @@ final class SauceAppStore: ObservableObject {
 
     func select(_ asset: FfiSauceAsset, within tracks: [FfiSauceAsset]? = nil) {
         guard loadingID == nil, savingID != asset.sauceId, !changingLibrary else { return }
-        originalOrder = (tracks ?? assets).map(\.sauceId)
+        let shared = sharedCollections.first { $0.tracks.contains { $0.sauceId == asset.sauceId } }
+        originalOrder = (tracks ?? shared?.tracks ?? personalAssets).map(\.sauceId)
         orderQueue(start: asset.sauceId)
         load(asset)
     }
@@ -223,7 +237,7 @@ final class SauceAppStore: ObservableObject {
     }
 
     func playExport(_ asset: FfiSauceAsset) {
-        originalOrder = assets.map(\.sauceId)
+        originalOrder = personalAssets.map(\.sauceId)
         orderQueue(start: asset.sauceId)
         load(asset, audition: true)
     }

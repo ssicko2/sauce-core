@@ -165,9 +165,36 @@ fn require_asset(db: &SauceDb, id: &str) -> Result<SauceAsset, FfiError> {
 }
 
 impl SauceCore {
+    // Reserve only directories belonging to an incoming drop. A Files user
+    // may already keep unrelated recordings under Documents/Shared.
+    fn managed_collab_path(&self, path: &Path) -> Result<bool, FfiError> {
+        let Some(root) = self.sync.shared_dir() else {
+            return Ok(false);
+        };
+        let Some(id) = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|suffix| suffix.iter().next())
+            .and_then(|component| component.to_str())
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .database()?
+            .collab_drop(id)?
+            .is_some_and(|d| d.direction == sauce_db::DropDirection::Incoming))
+    }
+
     fn index(&self, path: &Path, kind: FfiAssetKind) -> Result<(SauceAsset, Change), FfiError> {
         let path = path_string(&path.canonicalize()?)?;
         let existing = self.database()?.asset_by_path(&path)?;
+        // The managed directory also contains standalone stem WAVs. They must
+        // never become independent personal tracks during a Files refresh.
+        if self.managed_collab_path(Path::new(&path))? {
+            return existing
+                .map(|a| (a, Change::Same))
+                .ok_or_else(|| invalid("Managed collab file"));
+        }
         let mut asset = existing
             .clone()
             .unwrap_or_else(|| SauceAsset::new(&path, ""));
@@ -199,6 +226,9 @@ impl SauceCore {
         let saved = {
             let db = self.database()?;
             let mut asset = require_asset(&db, id)?;
+            if db.source_drop_id(id)?.is_some() {
+                return Err(invalid("Shared tracks are read-only"));
+            }
             write(Path::new(&asset.file_path))?;
             refresh(&mut asset)?;
             if let Some(kind) = kind {
@@ -235,6 +265,11 @@ impl SauceCore {
         let root = Path::new(&dir_path);
         let mut pending = vec![root.to_owned()];
         while let Some(folder) = pending.pop() {
+            if self
+                .managed_collab_path(&folder.canonicalize().unwrap_or_else(|_| folder.clone()))?
+            {
+                continue;
+            }
             let dir = match fs::read_dir(&folder) {
                 Ok(dir) => dir,
                 Err(e) if folder == root => return Err(e.into()),

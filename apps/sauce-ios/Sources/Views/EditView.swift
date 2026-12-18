@@ -77,7 +77,10 @@ struct EditView: View {
                     ScreenHeading(title: "Edit").id("top")
                     if let selection = selected {
                         selector(selection)
-                        if let failure {
+                        if store.sharedIDs.contains(selection.sauceId) {
+                            Label("Shared tracks are read-only. Export a mix to edit your own copy.", systemImage: "lock")
+                                .font(.subheadline).foregroundStyle(Ink.secondary).studioGlass()
+                        } else if let failure {
                             ContentUnavailableView("Couldn’t open track", systemImage: "exclamationmark.triangle",
                                                    description: Text(failure))
                             Button("Try Again") { Task { await open(selection) } }.buttonStyle(ActionStyle())

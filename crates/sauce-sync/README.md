@@ -56,7 +56,20 @@ Tickets are URL-safe Base64 JSON containing a random 32-byte secret. Treat them 
 
 The default `DirectPairingProvider` reads enabled peers and their latest address hints from SQLite. A future Supabase adapter can implement `DiscoveryProvider` and be passed through `SyncConfig::discovery`. Its `report_presence` receives reachability data and its `list_target_peers` returns address hints. It cannot grant trust or override the stored peer role.
 
-## Transfer semantics
+## Account devices and collab drops
+
+`SauceCore.getLocalSyncIdentity()` returns the persistent endpoint ID even when stopped. Start and enable sync before publishing the personal ticket. A stopped or disabled node returns an empty ticket. Only the account owner should be able to read or replace these registrations. Account verification and distribution belong to the host app. A live account invitation supports multiple devices for up to ten minutes, with a different credential per pair. Request a fresh registration when the node restarts or the invitation expires. Repeating a pairing authenticates the endpoint and refreshes the saved routes. Personal transfers still honor the configured sender and receiver roles.
+
+Use the following flow on a host worker for a collaboration.
+
+1. Start sync on the producer. Call `createCollabDrop` with a canonical UUID or an empty ID for local generation, a title, owner handle, Extra Key and selected library IDs. The short Extra Key is a lookup code. Keep the returned `sauce-collab://` ticket private to the intended recipients. It embeds a random 256-bit bearer secret. The drop ticket and secret are stored in the private SQLite database as text. Keep them out of logs, analytics and public presence.
+2. Start sync on the recipient. Call `acceptCollabDrop` to store the ticket and `syncCollabDrop` to authenticate and fetch the current selection. The first successful handshake registers the iroh node automatically. An owner may preauthorize a node with `authorizeCollabPeer`. This does not turn the drop into an allowlist. Anyone with the ticket and a new endpoint can join. Revocation blocks that specific node until explicitly authorized again. Deactivate the drop if the ticket leaks. Neither action can recall files already downloaded.
+3. Use `updateCollabDropTracks` to replace the entire selection. The next explicit pull adds new tracks, replaces changed revisions and removes withdrawn tracks from that drop. Personal background sync does not poll drops. After an endpoint restart the producer can call `refreshCollabDropTicket` and distribute the new hints. Reaccepting on the same drop requires the original sender and secret.
+4. `getCollabDropManifest` returns the producer's track IDs for indexed members. `listDropTracks` returns playable local `FfiSauceAsset` rows. Incoming audio, embedded artwork, lyrics and indexed stems live under `Shared/<drop UUID>/` beside `Synced/`, or under the configured sync directory when it has a different name. Each incoming recording gets a separate local ID. Generic folder scans skip this managed directory. Personal manifests and outgoing drop selections exclude incoming recordings.
+
+The same iroh endpoint negotiates a separate `/sauce/collab/1` protocol. It accepts a drop credential, then only pull requests for offered revisions and a completion message. It never enrolls a personal peer. The sender checks activity, version, membership and device revocation during streaming. The receiver verifies all file hashes before publishing a batch and committing membership and version in one SQLite transaction.
+
+## Personal transfer semantics
 
 - Each bidirectional stream carries four-byte big-endian length-prefixed JSON control frames. A receiver requests a specific offered ID and version. Binary data follows in audio, optional LRC and requested stem order, with exact byte counts from the manifest. File I/O uses 64 KiB buffers. Control frames are limited to 16 MiB and the default per-asset limit is 32 GiB.
 - New and newer assets transfer automatically. Equal versions repair differing audio hashes, missing files, changed sidecars and requested stem sets. Older versions never overwrite newer local revisions. A bidirectional pairing follows the same rule with the current sender authoritative for an equal-version hash conflict. The protocol does not propagate deletions.

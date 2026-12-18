@@ -31,20 +31,46 @@ final class SyncController: ObservableObject {
     private let startPreference = "sauce.start-sync"
     private var connected = Set<String>()
 
-    func attach(_ bridge: SauceCore, onLibraryChange: @escaping () -> Void) {
+    var onEnabled: (() async -> Void)?
+
+    func attach(_ bridge: SauceCore, onLibraryChange: @escaping () -> Void) async {
         core = bridge
         self.onLibraryChange = onLibraryChange
         busy = true
-        Task {
-            await refreshStatus()
-            busy = false
-            if status?.syncEnabled == true && (!peers.isEmpty || UserDefaults.standard.bool(forKey: startPreference)) {
-                run(.enable)
-            }
+        defer { busy = false }
+        await refreshStatus()
+        if status?.syncEnabled == true && (!peers.isEmpty || UserDefaults.standard.bool(forKey: startPreference)) {
+            do { try await ensureRunning() }
+            catch { record(error.localizedDescription, error: true) }
         }
     }
 
-    private func refreshStatus() async {
+    func ensureRunning() async throws {
+        guard let core else { throw AccountError.message("The library is starting up.") }
+        guard !enabled else { return }
+        try await Task.detached {
+            try core.setSyncEnabled(enabled: true)
+            _ = try core.startSync()
+        }.value
+        UserDefaults.standard.set(true, forKey: startPreference)
+        await refreshStatus()
+        startPolling()
+        record("Sync started")
+    }
+
+    func stopForSignOut() async throws {
+        guard let core else { return }
+        poller?.cancel()
+        poller = nil
+        try await Task.detached { try core.stopSync() }.value
+        UserDefaults.standard.set(false, forKey: startPreference)
+        connected.removeAll()
+        transfers = []
+        ticket = ""
+        await refreshStatus()
+    }
+
+    func refreshStatus() async {
         guard let core else { return }
         let (info, paired) = await Task.detached(priority: .utility) {
             (core.syncStatus(), Result { try core.listPairedPeers() })
@@ -91,17 +117,11 @@ final class SyncController: ObservableObject {
                     connected.remove(id)
                     record("Device unpaired")
                 case .enable, .pair, .pull:
-                    if !enabled {
-                        try await Task.detached {
-                            try core.setSyncEnabled(enabled: true)
-                            _ = try core.startSync()
-                        }.value
-                        UserDefaults.standard.set(true, forKey: startPreference)
-                        await refreshStatus()
-                        startPolling()
-                        record("Sync started")
+                    try await ensureRunning()
+                    if case .enable = action {
+                        await onEnabled?()
+                        break
                     }
-                    if case .enable = action { break }
                     if case .pair = action {
                         let device = try await Task.detached {
                             try core.pairWithTicket(ticket: code)
@@ -184,7 +204,7 @@ final class SyncController: ObservableObject {
         peers.first { $0.peerEndpointId == id }?.deviceName ?? String(id.prefix(8))
     }
 
-    private func record(_ text: String, error: Bool = false) {
+    func record(_ text: String, error: Bool = false) {
         activity.insert(ActivityEntry(text: text, isError: error), at: 0)
         if activity.count > 80 { activity.removeLast(activity.count - 80) }
     }

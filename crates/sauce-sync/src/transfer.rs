@@ -1,7 +1,7 @@
 use crate::{
     auth::Session,
     install::Install,
-    manifest::{self, Offer},
+    manifest::{self, Offer, Plan, Selection},
     network,
     node::Inner,
     wire::{self, Frame, CHUNK},
@@ -65,10 +65,27 @@ async fn serve(
     if !node.role.sends() || !session.role.receives() {
         return Err(SyncError::Unauthorized);
     }
-    let offers = manifest::build(node, only).await?;
-    session.check(node)?;
+    let offers = manifest::build(node, Selection::Personal(only)).await?;
+    serve_offers(node, tx, rx, offers, None, |_| session.check(node)).await
+}
+
+/// Both protocols only serve the frozen offers. A request never turns into
+/// an arbitrary library lookup, even when the caller knows a private ID.
+pub(crate) async fn serve_offers(
+    node: &Inner,
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    offers: Vec<Offer>,
+    drop_version: Option<u32>,
+    check: impl Fn(Option<&str>) -> Result<()>,
+) -> Result<SyncSummary> {
+    check(None)?;
     let items = offers.iter().map(|o| o.item.clone()).collect();
-    wire::send(tx, &Frame::Manifest { items }).await?;
+    let frame = match drop_version {
+        Some(version) => Frame::DropManifest { version, items },
+        None => Frame::Manifest { items },
+    };
+    wire::send(tx, &frame).await?;
     let mut offers: HashMap<_, _> = offers
         .into_iter()
         .map(|o| (o.item.sauce_id.clone(), o))
@@ -78,8 +95,9 @@ async fn serve(
         ..Default::default()
     };
     loop {
-        match wire::recv(rx).await? {
+        match wire::read_frame(rx, 16384).await? {
             Frame::Done => {
+                check(None)?;
                 wire::send(tx, &Frame::Complete).await?;
                 return Ok(summary);
             }
@@ -88,12 +106,19 @@ async fn serve(
                 version,
                 include_stems,
             } => {
-                session.check(node)?;
+                check(Some(&sauce_id))?;
                 let offer = offers
                     .remove(&sauce_id)
                     .filter(|o| o.item.version == version)
                     .ok_or(SyncError::Invalid("unoffered asset or revision"))?;
-                stream_files(node, tx, &offer, include_stems, &mut summary).await?;
+                stream_files(node, tx, &offer, include_stems, &mut summary, || {
+                    if drop_version.is_some() {
+                        check(Some(&sauce_id))
+                    } else {
+                        node.check()
+                    }
+                })
+                .await?;
             }
             _ => return Err(SyncError::Invalid("expected pull or done")),
         }
@@ -106,6 +131,7 @@ async fn stream_files(
     offer: &Offer,
     include_stems: bool,
     summary: &mut SyncSummary,
+    check: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let item = &offer.item;
     let sizes = std::iter::once(item.audio_size_bytes)
@@ -130,6 +156,7 @@ async fn stream_files(
             node.check()?;
             let n = remaining.min(CHUNK as u64) as usize;
             file.read_exact(&mut buffer[..n]).await?;
+            check()?;
             wire::write(tx, &buffer[..n]).await?;
             remaining -= n as u64;
             done += n as u64;
@@ -156,7 +183,7 @@ async fn receive(
     // sees the revision already committed by a live push, and vice versa.
     let _guard = node.download.lock().await;
     session.check(node)?;
-    let plans = manifest::compare(node, items).await?;
+    let plans = manifest::compare(node, items, None).await?;
     node.emit(SyncEvent::ManifestCompared {
         to_download: plans.len(),
     });
@@ -164,56 +191,86 @@ async fn receive(
         peers_synced: 1,
         ..Default::default()
     };
-    let mut buffer = vec![0; CHUNK];
     for plan in plans {
         session.check(node)?;
         let sauce_id = plan.item.sauce_id.clone();
         let version = plan.item.version;
-        let total = plan.item.total(node.include_stems)?;
-        let mut install = Install::new(node, plan)?;
-        wire::send(
+        let install = download(
+            node,
             tx,
-            &Frame::Pull {
-                sauce_id: sauce_id.clone(),
-                version,
-                include_stems: node.include_stems,
-            },
+            rx,
+            &node.dir,
+            plan,
+            node.include_stems,
+            &mut summary,
         )
         .await?;
-        let mut done = 0;
-        for part in &mut install.parts {
-            let mut file = part.create()?;
-            let mut remaining = part.size;
-            let mut hasher = blake3::Hasher::new();
-            while remaining != 0 {
-                node.check()?;
-                let n = remaining.min(CHUNK as u64) as usize;
-                wire::read(rx, &mut buffer[..n]).await?;
-                hasher.update(&buffer[..n]);
-                file.write_all(&buffer[..n]).await?;
-                remaining -= n as u64;
-                done += n as u64;
-                node.progress(&sauce_id, done, total);
-            }
-            file.flush().await?;
-            if hasher.finalize().to_string() != part.hash {
-                return Err(SyncError::Integrity(sauce_id));
-            }
-            file.sync_all().await?;
-            summary.files_transferred += 1;
-        }
         let local_path = install.publish(node, session)?;
-        summary.assets_synced += 1;
-        summary.bytes_transferred += done;
         node.emit(SyncEvent::AssetSynced {
             sauce_id,
             version,
             local_path,
         });
     }
+    finish(tx, rx).await?;
+    Ok(summary)
+}
+
+pub(crate) async fn download(
+    node: &Inner,
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    dir: &std::path::Path,
+    plan: Plan,
+    include_stems: bool,
+    summary: &mut SyncSummary,
+) -> Result<Install> {
+    let mut buffer = vec![0; CHUNK];
+    let sauce_id = plan.local_id.clone();
+    let version = plan.item.version;
+    let remote_id = plan.item.sauce_id.clone();
+    let total = plan.item.total(include_stems)?;
+    let mut install = Install::new(dir, plan, include_stems)?;
+    wire::send(
+        tx,
+        &Frame::Pull {
+            sauce_id: remote_id,
+            version,
+            include_stems,
+        },
+    )
+    .await?;
+    let mut done = 0;
+    for part in &mut install.parts {
+        let mut file = part.create()?;
+        let mut remaining = part.size;
+        let mut hasher = blake3::Hasher::new();
+        while remaining != 0 {
+            node.check()?;
+            let n = remaining.min(CHUNK as u64) as usize;
+            wire::read(rx, &mut buffer[..n]).await?;
+            hasher.update(&buffer[..n]);
+            file.write_all(&buffer[..n]).await?;
+            remaining -= n as u64;
+            done += n as u64;
+            node.progress(&sauce_id, done, total);
+        }
+        file.flush().await?;
+        if hasher.finalize().to_string() != part.hash {
+            return Err(SyncError::Integrity(sauce_id));
+        }
+        file.sync_all().await?;
+        summary.files_transferred += 1;
+    }
+    summary.assets_synced += 1;
+    summary.bytes_transferred += done;
+    Ok(install)
+}
+
+pub(crate) async fn finish(tx: &mut SendStream, rx: &mut RecvStream) -> Result<()> {
     wire::send(tx, &Frame::Done).await?;
     if !matches!(wire::recv(rx).await?, Frame::Complete) {
         return Err(SyncError::Invalid("missing completion acknowledgement"));
     }
-    Ok(summary)
+    Ok(())
 }

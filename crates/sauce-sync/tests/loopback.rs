@@ -79,6 +79,283 @@ async fn devices() -> (Device, Device) {
 }
 
 #[tokio::test]
+async fn personal_repair_refreshes_live_routes_after_restart_without_redownloading() {
+    let (sender, phone) = devices().await;
+    let track = sender.save("same.wav", b"account song", false);
+    assert_eq!(phone.node.sync_now().await.unwrap().assets_synced, 1);
+    let before = phone.get(&track.sauce_id);
+    let id = sender.node.endpoint_id();
+    sender.node.shutdown().await;
+    // Simulate stale backend hints independently of ephemeral port reuse.
+    {
+        let db = phone.db.lock().unwrap();
+        db.touch_peer(&id, "{}").unwrap();
+    }
+    let reopened = SyncNode::start(local(Role::Sender, &sender.dir), sender.db.clone())
+        .await
+        .unwrap();
+    assert_eq!(reopened.endpoint_id(), id);
+    let ticket = reopened.account_pairing_ticket().unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(
+        &B64.decode(ticket.strip_prefix("sauce-pair://").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        phone.node.pair_with_ticket(&ticket).await.unwrap();
+        let peers = phone.db.lock().unwrap().paired_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&peers[0].last_addr_json).unwrap(),
+            payload["endpoint_addr"]
+        );
+        assert_eq!(phone.node.sync_now().await.unwrap().bytes_transferred, 0);
+    }
+    assert_eq!(reopened.endpoint_id(), id);
+    assert_eq!(phone.get(&track.sauce_id), before);
+    phone.node.shutdown().await;
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn collab_denies_invalid_secret_and_cannot_retarget_an_accepted_drop() {
+    let sender = Device::new(Role::Sender, false).await;
+    let receiver = Device::new(Role::Receiver, false).await;
+    let track = sender.save("mix.wav", b"mix", true);
+    let d = sender
+        .node
+        .create_collab_drop(
+            String::new(),
+            "Mix".into(),
+            "producer".into(),
+            "EXTRA".into(),
+            &[track.sauce_id],
+        )
+        .unwrap();
+    let bytes = B64
+        .decode(d.scoped_ticket.strip_prefix("sauce-collab://").unwrap())
+        .unwrap();
+    let mut ticket: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(ticket["share_secret"].as_str().unwrap().len(), 64);
+    assert!(ticket.get("extra_key").is_none());
+    ticket["share_secret"] = "00".repeat(32).into();
+    let bad = format!("sauce-collab://{}", B64.encode(ticket.to_string()));
+    receiver
+        .node
+        .accept_collab_drop(&d.drop_id, String::new(), String::new(), &bad)
+        .unwrap();
+    assert!(matches!(
+        receiver.node.sync_collab_drop(&d.drop_id).await,
+        Err(SyncError::Unauthorized)
+    ));
+    assert_eq!(receiver.count(), 0);
+    assert!(receiver
+        .db
+        .lock()
+        .unwrap()
+        .list_assets()
+        .unwrap()
+        .is_empty());
+    assert!(!sender
+        .db
+        .lock()
+        .unwrap()
+        .collab_access(&d.drop_id, 1, &receiver.node.endpoint_id(), None)
+        .unwrap());
+    let other = Device::new(Role::Receiver, false).await;
+    other
+        .node
+        .accept_collab_drop(&d.drop_id, String::new(), String::new(), &d.scoped_ticket)
+        .unwrap();
+    assert!(other
+        .node
+        .accept_collab_drop(&d.drop_id, String::new(), String::new(), &bad)
+        .is_err());
+    assert!(other
+        .node
+        .accept_collab_drop(
+            &d.drop_id,
+            String::new(),
+            String::new(),
+            &sender.node.create_pairing_ticket().unwrap()
+        )
+        .is_err());
+    sender.node.set_sync_enabled(false).await.unwrap();
+    assert!(matches!(
+        other.node.sync_collab_drop(&d.drop_id).await,
+        Err(SyncError::Disabled)
+    ));
+    for device in [&sender, &receiver, &other] {
+        device.node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn drop_ids_never_alias_personal_assets_or_rebroadcast_into_personal_sync() {
+    let sender = Device::new(Role::Sender, false).await;
+    let rapper = Device::new(Role::Bidirectional, false).await;
+    let tablet = Device::new(Role::Receiver, false).await;
+    let song = sender.save("mix.wav", b"collab", true);
+    let mut same = SauceAsset::new(
+        rapper.dir.join("original.wav").to_str().unwrap(),
+        blake3::hash(b"private").to_string(),
+    );
+    fs::write(&same.file_path, b"private").unwrap();
+    same.sauce_id = song.sauce_id.clone();
+    rapper.db.lock().unwrap().upsert_asset(&same).unwrap();
+    let path = sender.dir.join("vocals.wav");
+    fs::write(&path, b"vocals").unwrap();
+    let stem = Stem {
+        name: "vocals".into(),
+        file_path: path.to_str().unwrap().into(),
+        blake3_hash: hash_file_blake3(&path).unwrap(),
+    };
+    sender
+        .db
+        .lock()
+        .unwrap()
+        .save_asset_with_stems(&song, &[stem])
+        .unwrap();
+    for _ in 0..2 {
+        let d = sender
+            .node
+            .create_collab_drop(
+                String::new(),
+                "Shared".into(),
+                "producer".into(),
+                "code".into(),
+                std::slice::from_ref(&song.sauce_id),
+            )
+            .unwrap();
+        rapper
+            .node
+            .accept_collab_drop(&d.drop_id, String::new(), String::new(), &d.scoped_ticket)
+            .unwrap();
+        assert_eq!(
+            rapper
+                .node
+                .sync_collab_drop(&d.drop_id)
+                .await
+                .unwrap()
+                .tracks_synced,
+            1
+        );
+        let shared = rapper
+            .db
+            .lock()
+            .unwrap()
+            .list_drop_tracks(&d.drop_id)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_ne!(shared.sauce_id, song.sauce_id);
+        assert_eq!(fs::read(shared.file_path).unwrap(), b"collab");
+        let stems = rapper
+            .db
+            .lock()
+            .unwrap()
+            .list_stems(&shared.sauce_id)
+            .unwrap();
+        assert_eq!(fs::read(&stems[0].file_path).unwrap(), b"vocals");
+        assert_eq!(
+            rapper
+                .db
+                .lock()
+                .unwrap()
+                .source_drop_id(&shared.sauce_id)
+                .unwrap(),
+            Some(d.drop_id)
+        );
+        assert!(rapper
+            .node
+            .create_collab_drop(
+                String::new(),
+                "Forward".into(),
+                "rapper".into(),
+                "key".into(),
+                std::slice::from_ref(&shared.sauce_id)
+            )
+            .is_err());
+        tablet.pair(&rapper).await;
+        assert_eq!(
+            rapper
+                .node
+                .notify_asset_updated(shared.sauce_id)
+                .await
+                .unwrap()
+                .assets_synced,
+            0
+        );
+    }
+    assert_eq!(rapper.db.lock().unwrap().list_assets().unwrap().len(), 3);
+    assert_eq!(
+        rapper.db.lock().unwrap().get_sync_manifest().unwrap().len(),
+        1
+    );
+    assert_eq!(tablet.node.sync_now().await.unwrap().assets_synced, 1);
+    assert_eq!(tablet.count(), 1);
+    assert_eq!(
+        fs::read(tablet.get(&same.sauce_id).file_path).unwrap(),
+        b"private"
+    );
+    for device in [&sender, &rapper, &tablet] {
+        device.node.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_hash_rolls_back_whole_drop_and_keeps_previous_revision() {
+    let sender = Device::new(Role::Sender, false).await;
+    let phone = Device::new(Role::Receiver, false).await;
+    let mut song = sender.save("mix.wav", b"original", false);
+    let d = sender
+        .node
+        .create_collab_drop(
+            String::new(),
+            "Mix".into(),
+            "producer".into(),
+            "code".into(),
+            std::slice::from_ref(&song.sauce_id),
+        )
+        .unwrap();
+    phone
+        .node
+        .accept_collab_drop(&d.drop_id, String::new(), String::new(), &d.scoped_ticket)
+        .unwrap();
+    phone.node.sync_collab_drop(&d.drop_id).await.unwrap();
+    let before = phone
+        .db
+        .lock()
+        .unwrap()
+        .list_drop_tracks(&d.drop_id)
+        .unwrap();
+    let other = sender.save("new.wav", b"secondary", false);
+    fs::write(&song.file_path, b"revision").unwrap();
+    song.blake3_hash = hash_file_blake3(&song.file_path).unwrap();
+    {
+        let mut db = sender.db.lock().unwrap();
+        db.upsert_asset(&song).unwrap();
+        db.update_collab_drop_tracks(&d.drop_id, &[song.sauce_id, other.sauce_id])
+            .unwrap();
+    }
+    fs::write(other.file_path, b"corrupted").unwrap();
+    assert!(matches!(
+        phone.node.sync_collab_drop(&d.drop_id).await,
+        Err(SyncError::Integrity(_))
+    ));
+    let db = phone.db.lock().unwrap();
+    assert_eq!(db.collab_drop(&d.drop_id).unwrap().unwrap().version, 1);
+    assert_eq!(db.list_drop_tracks(&d.drop_id).unwrap(), before);
+    assert_eq!(fs::read(&before[0].file_path).unwrap(), b"original");
+    assert_eq!(
+        fs::read_dir(phone.dir.join("Shared").join(d.drop_id))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn one_time_ticket_wrong_secret_and_unpaired_session() {
     let sender = Device::new(Role::Sender, false).await;
     let receiver = Device::new(Role::Receiver, false).await;
@@ -106,6 +383,8 @@ async fn one_time_ticket_wrong_secret_and_unpaired_session() {
         .unwrap()
         .is_empty());
     receiver.node.pair_with_ticket(&ticket).await.unwrap();
+    receiver.node.pair_with_ticket(&ticket).await.unwrap();
+    assert_eq!(receiver.db.lock().unwrap().paired_peers().unwrap().len(), 1);
     let peer = sender
         .db
         .lock()

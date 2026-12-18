@@ -72,6 +72,242 @@ fn config(temp: &TempDir, role: FfiSyncRole) -> FfiCoreConfig {
 fn core(temp: &TempDir) -> Arc<SauceCore> {
     SauceCore::new(config(temp, FfiSyncRole::Bidirectional)).unwrap()
 }
+fn local_device(temp: &TempDir) -> Arc<SauceCore> {
+    SauceCore::with_network(config(temp, FfiSyncRole::Bidirectional), Network::Loopback).unwrap()
+}
+
+#[test]
+fn account_identity_reuses_ticket_and_refreshes_pair_without_duplicates() {
+    let (a, b, c) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let pc = local_device(&a);
+    let phone =
+        SauceCore::with_network(config(&b, FfiSyncRole::Receiver), Network::Loopback).unwrap();
+    let tablet = local_device(&c);
+    let offline = phone.get_local_sync_identity().unwrap();
+    assert!(!offline.is_sync_running && offline.pairing_ticket.is_empty());
+    assert_eq!(phone.start_sync().unwrap(), offline.node_id);
+    pc.start_sync().unwrap();
+    tablet.start_sync().unwrap();
+    let live = phone.get_local_sync_identity().unwrap();
+    assert!(live.is_sync_running && live.pairing_ticket.starts_with("sauce-pair://"));
+    let song = pc
+        .import_local_file(wave(&a.path().join("account.wav")), FfiAssetKind::Song)
+        .unwrap();
+    for peer in [&pc, &tablet] {
+        for _ in 0..2 {
+            let p = peer.pair_with_ticket(live.pairing_ticket.clone()).unwrap();
+            assert_eq!(p.peer_endpoint_id, live.node_id);
+        }
+        assert_eq!(peer.list_paired_peers().unwrap().len(), 1);
+    }
+    assert_eq!(phone.list_paired_peers().unwrap().len(), 2);
+    phone.sync_now().unwrap();
+    assert!(phone.get_asset(song.sauce_id).unwrap().is_some());
+    pc.pair_with_ticket(live.pairing_ticket.clone()).unwrap();
+    assert_eq!(phone.sync_now().unwrap().files_transferred, 0);
+    phone.remove_paired_peer(pc.start_sync().unwrap()).unwrap();
+    assert!(pc.pair_with_ticket(live.pairing_ticket).is_err());
+    assert_eq!(phone.list_paired_peers().unwrap().len(), 1);
+    phone.set_sync_enabled(false).unwrap();
+    assert!(phone
+        .get_local_sync_identity()
+        .unwrap()
+        .pairing_ticket
+        .is_empty());
+}
+
+fn accept_drop(host: &SauceCore, d: &FfiCollabDrop) -> FfiCollabDrop {
+    host.accept_collab_drop(
+        d.drop_id.clone(),
+        d.title.clone(),
+        d.owner_handle.clone(),
+        d.scoped_ticket.clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn young_prod_shares_only_selected_mix_and_controls_each_collaborator() {
+    let (a, b, c) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let (producer, rapper, guest) = (local_device(&a), local_device(&b), local_device(&c));
+    let producer_id = producer.start_sync().unwrap();
+    let rapper_id = rapper.start_sync().unwrap();
+    let guest_id = guest.start_sync().unwrap();
+    let add = |name: &str| {
+        producer
+            .import_local_file(wave(&a.path().join(name)), FfiAssetKind::Beat)
+            .unwrap()
+    };
+    let private = add("private_beat.wav");
+    let first = add("posse_mix_v1.wav");
+    let secret = add("secret_demo.wav");
+    let mut image = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(32, 32, image::Rgb([124, 34, 170]))
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    producer
+        .update_asset_cover_art(first.sauce_id.clone(), image.into_inner())
+        .unwrap();
+    let first = producer
+        .save_asset_lyrics(first.sauce_id, "[00:00.10]Posse".into(), true)
+        .unwrap();
+    let outgoing = producer
+        .create_collab_drop(
+            String::new(),
+            "Posse".into(),
+            "youngprod".into(),
+            "SAUCE-7K9P-M4XQ".into(),
+            vec![first.sauce_id.clone()],
+        )
+        .unwrap();
+    let id = outgoing.drop_id.clone();
+    assert_eq!((outgoing.track_count, outgoing.version), (1, 1));
+    assert_eq!(outgoing.sender_node_id, producer_id);
+    assert!(outgoing.scoped_ticket.starts_with("sauce-collab://"));
+    assert!(rapper
+        .pair_with_ticket(outgoing.scoped_ticket.clone())
+        .is_err());
+    assert!(rapper
+        .accept_collab_drop(
+            "../private".into(),
+            String::new(),
+            String::new(),
+            outgoing.scoped_ticket.clone()
+        )
+        .is_err());
+    let incoming = accept_drop(&rapper, &outgoing);
+    assert_eq!(incoming.direction, "incoming");
+    assert!(incoming.extra_key.is_empty());
+    let manifest = producer.get_collab_drop_manifest(id.clone()).unwrap();
+    assert_eq!(manifest.len(), 1);
+    assert_eq!(manifest[0].track_id, first.sauce_id);
+    assert_eq!(manifest[0].content_hash, first.blake3_hash);
+    let result = rapper.sync_collab_drop(id.clone()).unwrap();
+    assert_eq!(
+        (result.tracks_synced, result.tracks_removed, result.version),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        result.bytes_transferred,
+        manifest[0].size_bytes
+            + fs::metadata(first.lrc_path.as_ref().unwrap())
+                .unwrap()
+                .len()
+    );
+    let tracks = rapper.list_drop_tracks(id.clone()).unwrap();
+    assert_eq!(tracks.len(), 1);
+    let received = &tracks[0];
+    assert_eq!(received.title, first.title);
+    let dir = b
+        .path()
+        .join("received/Shared")
+        .join(&id)
+        .canonicalize()
+        .unwrap();
+    assert_eq!(Path::new(&received.file_path).parent(), Some(dir.as_path()));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(received.blake3_hash, first.blake3_hash);
+    verify_hash(received);
+    assert!(rapper
+        .read_cover_art(received.file_path.clone())
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        rapper
+            .load_lyrics(received.file_path.clone())
+            .unwrap()
+            .lines[0]
+            .text,
+        "Posse"
+    );
+    rapper.load_track(received.file_path.clone(), None).unwrap();
+    assert_eq!(rapper.list_assets(None, None).unwrap(), tracks);
+    assert_eq!(
+        rapper.get_collab_drop_manifest(id.clone()).unwrap()[0].track_id,
+        first.sauce_id
+    );
+    for hidden in [private, secret] {
+        assert!(rapper.get_asset(hidden.sauce_id).unwrap().is_none());
+        assert!(rapper
+            .list_assets(None, Some(hidden.title))
+            .unwrap()
+            .is_empty());
+    }
+    assert!(producer.list_paired_peers().unwrap().is_empty());
+    assert!(rapper.list_paired_peers().unwrap().is_empty());
+    assert!(rapper
+        .update_collab_drop_tracks(id.clone(), vec![])
+        .is_err());
+    assert!(rapper
+        .save_asset_lyrics(received.sauce_id.clone(), "Overwrite".into(), true)
+        .is_err());
+    assert_eq!(
+        rapper
+            .sync_collab_drop(id.clone())
+            .unwrap()
+            .bytes_transferred,
+        0
+    );
+    let second = add("posse_mix_v2.wav");
+    assert!(producer
+        .update_collab_drop_tracks(id.clone(), vec!["absent".into()])
+        .is_err());
+    let updated = producer
+        .update_collab_drop_tracks(
+            id.clone(),
+            vec![first.sauce_id.clone(), second.sauce_id.clone()],
+        )
+        .unwrap();
+    assert_eq!((updated.version, updated.track_count), (2, 2));
+    let result = rapper.sync_collab_drop(id.clone()).unwrap();
+    assert_eq!((result.version, result.tracks_synced), (2, 1));
+    assert_eq!(rapper.list_drop_tracks(id.clone()).unwrap().len(), 2);
+    producer
+        .authorize_collab_peer(id.clone(), guest_id, Some("guest".into()))
+        .unwrap();
+    accept_drop(
+        &guest,
+        &producer.refresh_collab_drop_ticket(id.clone()).unwrap(),
+    );
+    assert_eq!(guest.sync_collab_drop(id.clone()).unwrap().tracks_synced, 2);
+    producer
+        .revoke_collab_peer(id.clone(), rapper_id.clone())
+        .unwrap();
+    let denied = rapper.sync_collab_drop(id.clone()).unwrap_err();
+    assert!(matches!(denied,FfiError::Sync{message} if message.contains("authentication")));
+    assert!(rapper.sync_collab_drop(id.clone()).is_err());
+    producer
+        .update_collab_drop_tracks(id.clone(), vec![second.sauce_id.clone()])
+        .unwrap();
+    let removed = guest.sync_collab_drop(id.clone()).unwrap();
+    assert_eq!((removed.tracks_removed, removed.tracks_synced), (1, 0));
+    assert_eq!(guest.list_assets(None, None).unwrap().len(), 1);
+    producer
+        .authorize_collab_peer(id.clone(), rapper_id, None)
+        .unwrap();
+    assert_eq!(
+        rapper.sync_collab_drop(id.clone()).unwrap().tracks_removed,
+        1
+    );
+    assert!(!Path::new(&received.file_path).exists());
+    assert!(!Path::new(received.lrc_path.as_ref().unwrap()).exists());
+    let changed = producer
+        .save_asset_lyrics(second.sauce_id, "[00:00.20]New".into(), true)
+        .unwrap();
+    let result = rapper.sync_collab_drop(id.clone()).unwrap();
+    assert_eq!((result.version, result.tracks_synced), (4, 1));
+    assert_eq!(
+        rapper.list_drop_tracks(id.clone()).unwrap()[0].blake3_hash,
+        changed.blake3_hash
+    );
+    producer.deactivate_collab_drop(id.clone()).unwrap();
+    assert!(!producer.list_collab_drops().unwrap()[0].is_active);
+    assert!(guest.sync_collab_drop(id.clone()).is_err());
+    assert!(rapper.sync_collab_drop(id.clone()).is_err());
+    assert!(producer.refresh_collab_drop_ticket(id).is_err());
+    assert_eq!(producer.list_assets(None, None).unwrap().len(), 4);
+}
+
 fn wave(path: &Path) -> String {
     let mut wav = hound::WavWriter::create(
         path,
@@ -606,6 +842,118 @@ fn validates_key_and_restores_identity_enabled_state() {
     assert_eq!(host.start_sync().unwrap(), id);
     assert!(host.sync_status().sync_enabled);
     assert!(!temp.path().join("library.db.sauce-key").exists());
+}
+
+#[test]
+fn shared_tracks_relocate_with_stems_and_lyrics_and_skip_personal_scans() {
+    let temp = tempdir().unwrap();
+    let old = temp.path().join("old-uuid");
+    let new = temp.path().join("new-uuid");
+    let settings = |root: &Path| FfiCoreConfig {
+        db_path: root
+            .join("Library/Application Support/library.db")
+            .to_str()
+            .unwrap()
+            .into(),
+        sync_dir: root.join("Documents/Synced").to_str().unwrap().into(),
+        ..config(&temp, FfiSyncRole::Receiver)
+    };
+    fs::create_dir_all(old.join("Library/Application Support")).unwrap();
+    let sender = local_device(&temp);
+    let song = sender
+        .import_local_file(wave(&temp.path().join("move.wav")), FfiAssetKind::Beat)
+        .unwrap();
+    let song = sender
+        .save_asset_lyrics(song.sauce_id, "[00:00.20]Moved".into(), true)
+        .unwrap();
+    {
+        let mut db =
+            sauce_db::SauceDb::open(config(&temp, FfiSyncRole::Bidirectional).db_path).unwrap();
+        let original = db.get_asset(&song.sauce_id).unwrap().unwrap();
+        let path = wave(&temp.path().join("stem.wav"));
+        let stem = sauce_db::Stem {
+            name: "vocals".into(),
+            blake3_hash: hash_file_blake3(&path).unwrap(),
+            file_path: path,
+        };
+        db.save_asset_with_stems(&original, &[stem]).unwrap();
+    }
+    let owner_id = sender.start_sync().unwrap();
+    let d = sender
+        .create_collab_drop(
+            "449393e0-e276-467d-8be4-b29c9f370ff6".into(),
+            "Rebase".into(),
+            "producer".into(),
+            "key".into(),
+            vec![song.sauce_id],
+        )
+        .unwrap();
+    let (device_id, local_id) = {
+        let phone = SauceCore::with_network(settings(&old), Network::Loopback).unwrap();
+        let device_id = phone.start_sync().unwrap();
+        accept_drop(&phone, &d);
+        phone.sync_collab_drop(d.drop_id.clone()).unwrap();
+        let local = phone
+            .list_drop_tracks(d.drop_id.clone())
+            .unwrap()
+            .pop()
+            .unwrap();
+        phone.stop_sync().unwrap();
+        (device_id, local.sauce_id)
+    };
+    fs::rename(old, &new).unwrap();
+    let phone = SauceCore::with_network(settings(&new), Network::Loopback).unwrap();
+    let dir = new
+        .join("Documents/Shared")
+        .join(&d.drop_id)
+        .canonicalize()
+        .unwrap();
+    let local = phone.get_asset(local_id.clone()).unwrap().unwrap();
+    assert_eq!(Path::new(&local.file_path).parent(), Some(dir.as_path()));
+    assert_eq!(
+        Path::new(local.lrc_path.as_ref().unwrap()).parent(),
+        Some(dir.as_path())
+    );
+    phone.load_track(local.file_path.clone(), None).unwrap();
+    assert_eq!(
+        phone.load_lyrics(local.file_path).unwrap().lines[0].text,
+        "Moved"
+    );
+    let db = sauce_db::SauceDb::open(settings(&new).db_path).unwrap();
+    let stem = db.list_stems(&local_id).unwrap().pop().unwrap();
+    assert_eq!(Path::new(&stem.file_path).parent(), Some(dir.as_path()));
+    assert!(Path::new(&stem.file_path).is_file());
+    assert!(phone
+        .import_local_file(stem.file_path, FfiAssetKind::Song)
+        .is_err());
+    let scan = phone
+        .scan_directory(
+            new.join("Documents").to_str().unwrap().into(),
+            FfiAssetKind::Song,
+        )
+        .unwrap();
+    assert_eq!(scan, FfiScanSummary::default());
+    assert_eq!(phone.list_assets(None, None).unwrap().len(), 1);
+    assert!(db.get_sync_manifest().unwrap().is_empty());
+    let unmanaged = new.join("Documents/Shared");
+    wave(&unmanaged.join("personal.wav"));
+    let scan = phone
+        .scan_directory(unmanaged.to_str().unwrap().into(), FfiAssetKind::Song)
+        .unwrap();
+    assert_eq!(scan.imported, 1);
+    assert!(scan.errors.is_empty());
+    assert_eq!(db.get_sync_manifest().unwrap().len(), 1);
+    assert_eq!(device_id, phone.start_sync().unwrap());
+    sender.stop_sync().unwrap();
+    assert_eq!(owner_id, sender.start_sync().unwrap());
+    let refreshed = sender
+        .refresh_collab_drop_ticket(d.drop_id.clone())
+        .unwrap();
+    assert_eq!(accept_drop(&phone, &refreshed).track_count, 1);
+    assert_eq!(
+        phone.sync_collab_drop(d.drop_id).unwrap().bytes_transferred,
+        0
+    );
 }
 
 #[test]

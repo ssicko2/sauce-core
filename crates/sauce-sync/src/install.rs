@@ -7,8 +7,9 @@ use crate::{
     node::Inner,
     Result, SyncError,
 };
-use sauce_db::{AssetSource, SauceAsset, Stem};
+use sauce_db::{AssetSource, CollabReplica, SauceAsset, Stem};
 use std::{
+    collections::HashSet,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -128,6 +129,14 @@ fn path_str(path: &Path) -> Result<String> {
         .ok_or(SyncError::Invalid("non-UTF8 sync directory"))
 }
 
+fn managed(dir: &Path, id: &str, path: &Path) -> bool {
+    path.parent() == Some(dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.starts_with(&format!("{id}.")))
+}
+
 pub struct Install {
     pub parts: Vec<Part>,
     plan: Plan,
@@ -135,10 +144,9 @@ pub struct Install {
     stems: Vec<Stem>,
 }
 impl Install {
-    pub fn new(node: &Inner, plan: Plan) -> Result<Self> {
+    pub fn new(dir: &Path, plan: Plan, include_stems: bool) -> Result<Self> {
         let item = &plan.item;
-        let dir = &node.dir;
-        let id = &item.sauce_id;
+        let id = &plan.local_id;
         let mut parts = vec![Part::new(
             dir,
             id,
@@ -156,7 +164,7 @@ impl Install {
             None
         };
         let mut stems = Vec::new();
-        if node.include_stems {
+        if include_stems {
             for stem in &item.stems {
                 let part = Part::new(
                     dir,
@@ -204,14 +212,7 @@ impl Install {
         })
     }
 
-    pub fn publish(mut self, node: &Inner, session: &Session) -> Result<String> {
-        session.check(node)?;
-        let mut db = lock(&node.db)?;
-        node.check()?;
-        let id = &self.asset.sauce_id;
-        if db.get_asset(id)? != self.plan.existing {
-            return Err(sauce_db::DbError::Conflict.into());
-        }
+    fn swap(&mut self) -> Result<()> {
         // No awaits during publication. Install the audio last, then commit SQLite.
         for part in self.parts.iter_mut().rev() {
             part.install()?;
@@ -221,7 +222,11 @@ impl Install {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        db.import_synced_asset(&self.asset, &self.stems, self.plan.existing.as_ref())?;
+        Ok(())
+    }
+
+    fn commit(&mut self, dir: &Path) {
+        let id = &self.asset.sauce_id;
         for part in &mut self.parts {
             part.commit();
         }
@@ -236,18 +241,69 @@ impl Install {
                 .chain(self.plan.old_stems.iter().map(|s| &s.file_path));
             for path in obsolete {
                 let path = Path::new(path);
-                if path.parent() == Some(&node.dir)
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|s| s.starts_with(&format!("{id}.")))
-                    && !self.parts.iter().any(|p| p.dest == path)
-                {
+                if managed(dir, id, path) && !self.parts.iter().any(|p| p.dest == path) {
                     remove(path);
                 }
             }
         }
+    }
+
+    pub fn publish(mut self, node: &Inner, session: &Session) -> Result<String> {
+        session.check(node)?;
+        let mut db = lock(&node.db)?;
+        node.check()?;
+        if db.get_asset(&self.asset.sauce_id)? != self.plan.existing {
+            return Err(sauce_db::DbError::Conflict.into());
+        }
+        self.swap()?;
+        db.import_synced_asset(&self.asset, &self.stems, self.plan.existing.as_ref())?;
+        self.commit(&node.dir);
         Ok(self.asset.file_path)
+    }
+
+    /// Keep every backup alive until the entire drop has committed. A failed
+    /// swap or SQLite transaction rolls back through Part::drop.
+    pub fn publish_drop(
+        node: &Inner,
+        dir: &Path,
+        drop_id: &str,
+        version: u32,
+        keep: &HashSet<String>,
+        mut batch: Vec<Self>,
+    ) -> Result<u32> {
+        let mut db = lock(&node.db)?;
+        node.check()?;
+        for install in &mut batch {
+            install.swap()?;
+        }
+        let changes: Vec<_> = batch
+            .iter()
+            .map(|i| CollabReplica {
+                remote_id: &i.plan.item.sauce_id,
+                asset: &i.asset,
+                stems: &i.stems,
+                expected: i.plan.existing.as_ref(),
+            })
+            .collect();
+        let removed = db.apply_collab_manifest(drop_id, version, keep, &changes)?;
+        for install in &mut batch {
+            install.commit(dir);
+            node.emit(crate::SyncEvent::AssetSynced {
+                sauce_id: install.asset.sauce_id.clone(),
+                version: install.asset.version,
+                local_path: install.asset.file_path.clone(),
+            });
+        }
+        for (id, paths) in &removed {
+            for path in paths {
+                if managed(dir, id, Path::new(path))
+                    && matches!(db.path_used_elsewhere(path, id), Ok(false))
+                {
+                    remove(Path::new(path));
+                }
+            }
+        }
+        Ok(removed.len() as u32)
     }
 }
 

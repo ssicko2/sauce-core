@@ -8,10 +8,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod collab;
 mod library;
 mod relocation;
 mod sync;
+pub use collab::{CollabDrop, CollabReplica};
 pub use library::Playlist;
+pub use relocation::library_root;
 pub use sync::{Stem, StoredPeer};
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +31,8 @@ pub enum DbError {
     InvalidNumber,
     #[error("Asset changed during transfer")]
     Conflict,
+    #[error("Unknown, inactive or incompatible collab drop or track")]
+    InvalidDrop,
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -57,6 +62,7 @@ macro_rules! text_enum {
 text_enum!(AssetKind { Song=>"song", Beat=>"beat", Loop=>"loop", Wip=>"wip" });
 text_enum!(AssetSource { Local=>"local", Synced=>"synced", Feed=>"feed" });
 text_enum!(LyricsMode { None=>"none", Plain=>"plain", Synced=>"synced" });
+text_enum!(DropDirection { Outgoing=>"outgoing", Incoming=>"incoming" });
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SauceAsset {
@@ -178,7 +184,7 @@ impl SauceDb {
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=3 => (),
+            1..=4 => (),
             other => return Err(DbError::Schema(other)),
         }
         if version < 2 {
@@ -186,6 +192,9 @@ impl SauceDb {
         }
         if version < 3 {
             tx.execute_batch(include_str!("library_v3.sql"))?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("collab_v4.sql"))?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -295,7 +304,7 @@ impl SauceDb {
     pub fn get_sync_manifest(&self) -> Result<Vec<ManifestEntry>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT sauce_id,version,blake3_hash FROM assets ORDER BY sauce_id")?;
+            .prepare("SELECT sauce_id,version,blake3_hash FROM assets WHERE source_drop_id IS NULL ORDER BY sauce_id")?;
         let rows = stmt.query_map([], |r| {
             Ok(ManifestEntry {
                 sauce_id: r.get(0)?,

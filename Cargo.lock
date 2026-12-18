@@ -3295,6 +3295,7 @@ dependencies = [
  "sauce-db",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

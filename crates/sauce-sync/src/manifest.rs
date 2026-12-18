@@ -2,7 +2,7 @@ use crate::{lock, node::Inner, Result, SyncError};
 use sauce_db::{hash_file_blake3, AssetKind, LyricsMode, SauceAsset, Stem};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -49,6 +49,7 @@ pub(crate) struct Offer {
 
 pub(crate) struct Plan {
     pub item: SyncManifestItem,
+    pub local_id: String,
     pub existing: Option<SauceAsset>,
     pub old_stems: Vec<Stem>,
 }
@@ -188,17 +189,19 @@ fn offer(a: SauceAsset, stems: Vec<Stem>) -> Result<Offer> {
     Ok(Offer { item, paths })
 }
 
-pub(crate) async fn build(node: &Inner, only: Option<String>) -> Result<Vec<Offer>> {
+pub(crate) enum Selection {
+    Personal(Option<String>),
+    Drop(String),
+}
+
+pub(crate) async fn build(node: &Inner, selection: Selection) -> Result<Vec<Offer>> {
     let db = node.db.clone();
     tokio::task::spawn_blocking(move || {
         let rows = {
             let db = lock(&db)?;
-            let assets = if let Some(id) = only {
-                vec![db
-                    .get_asset(&id)?
-                    .ok_or(SyncError::Invalid("unknown asset"))?]
-            } else {
-                db.list_assets()?
+            let assets = match selection {
+                Selection::Personal(only) => db.personal_assets(only.as_deref())?,
+                Selection::Drop(id) => db.list_drop_tracks(&id)?,
             };
             assets
                 .into_iter()
@@ -247,11 +250,23 @@ fn needed(
             }))
 }
 
-pub(crate) async fn compare(node: &Inner, items: Vec<SyncManifestItem>) -> Result<Vec<Plan>> {
-    let include_stems = node.include_stems;
+pub(crate) async fn compare(
+    node: &Inner,
+    items: Vec<SyncManifestItem>,
+    drop_id: Option<String>,
+) -> Result<Vec<Plan>> {
+    let include_stems = drop_id.is_some() || node.include_stems;
     let limit = node.max_asset_bytes;
     let db = node.db.clone();
     tokio::task::spawn_blocking(move || {
+        let members: HashMap<_, _> = match &drop_id {
+            Some(id) => lock(&db)?
+                .drop_members(id)?
+                .into_iter()
+                .map(|(remote, a)| (remote, a.sauce_id))
+                .collect(),
+            None => HashMap::new(),
+        };
         let mut ids = HashSet::new();
         let mut plans = Vec::new();
         for item in items {
@@ -259,19 +274,36 @@ pub(crate) async fn compare(node: &Inner, items: Vec<SyncManifestItem>) -> Resul
             if !ids.insert(item.sauce_id.clone()) || item.total(include_stems)? > limit {
                 return Err(SyncError::Invalid("duplicate or oversized asset"));
             }
+            // Never trust a producer-supplied UUID as a local library key.
+            let local_id = if drop_id.is_some() {
+                members
+                    .get(&item.sauce_id)
+                    .cloned()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string())
+            } else {
+                item.sauce_id.clone()
+            };
             let (existing, old_stems) = {
                 let db = lock(&db)?;
-                (
-                    db.get_asset(&item.sauce_id)?,
-                    db.list_stems(&item.sauce_id)?,
-                )
+                let existing = db.get_asset(&local_id)?;
+                if existing.is_some() && db.source_drop_id(&local_id)? != drop_id {
+                    return Err(SyncError::Unauthorized);
+                }
+                (existing, db.list_stems(&local_id)?)
             };
-            if existing
-                .as_ref()
-                .is_none_or(|a| needed(&item, a, &old_stems, include_stems))
-            {
+            if existing.as_ref().is_none_or(|a| {
+                needed(&item, a, &old_stems, include_stems)
+                    || (drop_id.is_some()
+                        && (a.version != item.version
+                            || hash_file_blake3(&a.file_path).ok().as_ref()
+                                != Some(&item.blake3_hash)
+                            || old_stems.iter().any(|s| {
+                                hash_file_blake3(&s.file_path).ok().as_ref() != Some(&s.blake3_hash)
+                            })))
+            }) {
                 plans.push(Plan {
                     item,
+                    local_id,
                     existing,
                     old_stems,
                 });

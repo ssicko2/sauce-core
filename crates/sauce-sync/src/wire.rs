@@ -19,6 +19,14 @@ pub enum Frame {
     Manifest {
         items: Vec<SyncManifestItem>,
     },
+    DropAuth {
+        drop_id: String,
+        share_secret: String,
+    },
+    DropManifest {
+        version: u32,
+        items: Vec<SyncManifestItem>,
+    },
     Pull {
         sauce_id: String,
         version: i64,
@@ -47,7 +55,7 @@ pub async fn hello(stream: &mut RecvStream) -> Result<Hello> {
         _ => Err(SyncError::Unauthorized),
     }
 }
-async fn read_frame(stream: &mut RecvStream, limit: usize) -> Result<Frame> {
+pub(crate) async fn read_frame(stream: &mut RecvStream, limit: usize) -> Result<Frame> {
     let mut prefix = [0; 4];
     read(stream, &mut prefix).await?;
     let len = u32::from_be_bytes(prefix) as usize;

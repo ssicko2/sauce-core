@@ -11,6 +11,13 @@ use tokio::{
 
 bridge_enum!(FfiSyncRole, Role, Sender, Receiver, Bidirectional);
 
+#[derive(uniffi::Record)]
+pub struct FfiLocalSyncIdentity {
+    pub node_id: String,
+    pub pairing_ticket: String,
+    pub is_sync_running: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FfiSyncStatus {
     pub is_running: bool,
@@ -149,13 +156,20 @@ impl Service {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn node(&self) -> Result<Arc<SyncNode>, FfiError> {
+    pub(crate) fn node(&self) -> Result<Arc<SyncNode>, FfiError> {
         self.state().node.clone().ok_or(FfiError::SyncStopped)
+    }
+
+    pub(crate) fn shared_dir(&self) -> Option<std::path::PathBuf> {
+        sauce_db::library_root(&self.config.sync_dir)
+            .join("Shared")
+            .canonicalize()
+            .ok()
     }
 
     // Only the calling host worker waits. The owned runtime remains free to
     // service incoming connections while the UI polls events or stops sync.
-    fn call<T: Send + 'static>(
+    pub(crate) fn call<T: Send + 'static>(
         &self,
         op: impl Future<Output = sauce_sync::Result<T>> + Send + 'static,
     ) -> Result<T, FfiError> {
@@ -212,6 +226,25 @@ impl Drop for Service {
 
 #[uniffi::export]
 impl SauceCore {
+    /// Account-private. A stopped or disabled node has no live invitation.
+    pub fn get_local_sync_identity(&self) -> Result<FfiLocalSyncIdentity, FfiError> {
+        let state = self.sync.state();
+        let node = state.node.as_deref();
+        let node_id = match node {
+            Some(n) => n.endpoint_id(),
+            None => self.sync.config.local_endpoint_id(&mut *self.database()?)?,
+        };
+        let pairing_ticket = match node {
+            Some(n) if n.sync_enabled() => n.account_pairing_ticket()?,
+            _ => String::new(),
+        };
+        Ok(FfiLocalSyncIdentity {
+            node_id,
+            pairing_ticket,
+            is_sync_running: node.is_some(),
+        })
+    }
+
     pub fn start_sync(&self) -> Result<String, FfiError> {
         let mut state = self.sync.state();
         if let Some(node) = &state.node {

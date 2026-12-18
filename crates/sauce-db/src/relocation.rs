@@ -91,15 +91,28 @@ fn resolved(path: PathBuf) -> Option<String> {
     path.canonicalize().ok()?.to_str().map(str::to_owned)
 }
 
+pub fn library_root(sync: &Path) -> &Path {
+    if sync.ends_with("Synced") {
+        sync.parent().unwrap_or(sync)
+    } else {
+        sync
+    }
+}
+
+fn shared_file(documents: &Path, drop_id: &str, old: &Path) -> Option<PathBuf> {
+    let id = uuid::Uuid::parse_str(drop_id).ok()?;
+    let path = documents
+        .join("Shared")
+        .join(id.to_string())
+        .join(old.file_name()?);
+    path.is_file().then_some(path)
+}
+
 impl SauceDb {
     /// Repair moved sandbox files before indexing or playback. Path changes
     /// are local bookkeeping and must never create a new sync revision.
     pub fn relocate_asset_paths(&mut self, sync: &Path, support: &Path) -> Result<()> {
-        let documents = if sync.ends_with("Synced") {
-            sync.parent().unwrap_or(sync)
-        } else {
-            sync
-        };
+        let documents = library_root(sync);
         let roots = Roots {
             documents,
             support,
@@ -109,19 +122,24 @@ impl SauceDb {
         let mut repairs = Vec::new();
         let tx = self.conn.transaction()?;
         {
-            let mut query = tx.prepare("SELECT sauce_id, file_path, lrc_path FROM assets")?;
+            let mut query =
+                tx.prepare("SELECT sauce_id, file_path, lrc_path, source_drop_id FROM assets")?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
                 let mut audio: String = row.get(1)?;
                 let mut lyrics: Option<String> = row.get(2)?;
+                let drop_id: Option<String> = row.get(3)?;
                 let mut changed = false;
                 let old = Path::new(&audio);
                 // iOS may deny the stat of a previous container altogether.
                 if !old.exists() {
-                    let found = roots
-                        .locate(old)
-                        .or_else(|| index.get_or_insert_with(|| masters(sync)).get(&id)?.clone());
+                    let found = match &drop_id {
+                        Some(drop) => shared_file(documents, drop, old),
+                        None => roots.locate(old).or_else(|| {
+                            index.get_or_insert_with(|| masters(sync)).get(&id)?.clone()
+                        }),
+                    };
                     if let Some(path) = found.and_then(resolved) {
                         audio = path;
                         changed = true;
@@ -129,10 +147,13 @@ impl SauceDb {
                 }
                 if let Some(old) = lyrics.as_deref().map(Path::new) {
                     if !old.exists() {
-                        let found = roots.locate(old).or_else(|| {
-                            let side = Path::new(&audio).with_extension("lrc");
-                            side.is_file().then_some(side)
-                        });
+                        let found = match &drop_id {
+                            Some(drop) => shared_file(documents, drop, old),
+                            None => roots.locate(old).or_else(|| {
+                                let side = Path::new(&audio).with_extension("lrc");
+                                side.is_file().then_some(side)
+                            }),
+                        };
                         if let Some(path) = found.and_then(resolved) {
                             lyrics = Some(path);
                             changed = true;
@@ -149,6 +170,30 @@ impl SauceDb {
                 tx.prepare("UPDATE assets SET file_path=?1, lrc_path=?2 WHERE sauce_id=?3")?;
             for repair in repairs {
                 update.execute(repair)?;
+            }
+        }
+        {
+            let mut query = tx.prepare(
+                "SELECT s.sauce_id,s.name,s.file_path,a.source_drop_id
+                FROM stems s JOIN assets a USING(sauce_id) WHERE source_drop_id IS NOT NULL",
+            )?;
+            let mut rows = query.query([])?;
+            let mut moved = Vec::new();
+            while let Some(row) = rows.next()? {
+                let old = PathBuf::from(row.get::<_, String>(2)?);
+                if !old.exists() {
+                    if let Some(path) =
+                        shared_file(documents, &row.get::<_, String>(3)?, &old).and_then(resolved)
+                    {
+                        moved.push((path, row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+                    }
+                }
+            }
+            for repair in moved {
+                tx.execute(
+                    "UPDATE stems SET file_path=?1 WHERE sauce_id=?2 AND name=?3",
+                    repair,
+                )?;
             }
         }
         Ok(tx.commit()?)

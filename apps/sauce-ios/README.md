@@ -1,6 +1,16 @@
 # sauce. for iPhone
 
-Version 0.1.0 (build 7) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+Version 0.1.0 (build 8) targets an arm64 iPhone running iOS 17 or later. The [iOS unsigned IPA workflow](../../.github/workflows/ios-ipa.yml) builds the app on macOS without an Apple account or signing secrets in GitHub. Your sideloading tool signs it locally before installation.
+
+## Accounts and Collab Drops
+
+The supplied Build 8 schema needs the [incoming preview migration](../../docs/supabase-build8-incoming.sql) for handle invites. Review and apply it as the table owner in the Supabase SQL editor after installing the tables and five RPCs. The original recipient policy tests the membership ID instead of the drop ID. The migration limits recipient reads to preview metadata and keeps access to the scoped ticket behind the acceptance RPC. No database credentials belong in the app.
+
+1. Sign in from **Sync** or **Settings**. Confirm your email first if prompted. The project URL and publishable key are configured in the app. Sign out to override them under **Developer Backend Config**. Local playback and Mix Mode work without an account.
+2. Open **Sync** on two devices signed in to the same account, enable sync and tap **Sync My Devices**. Personal pairing grants access to the personal library. Keep personal pairing tickets private. The CLI paste flow is under **Manual / PC CLI Pairing**.
+3. Use **New Drop (Extra Key)** to select tracks. Share the key privately or invite a handle. Keep the sender open. Supabase stores account data, device and drop tickets, membership and track metadata. Audio, embedded artwork, lyrics and attached stems travel over iroh.
+4. On another account, review the invitation or redeem the key. Check that no files arrive before **Accept & Sync**. Play the downloaded tracks in **Library → Shared**. On the producer, use **Update Mix** and refresh the recipient to check version changes.
+5. Revocation blocks the registered recipient node. The supplied membership table keeps a single device ID per account and drop. Deactivate the drop to block all nodes if a ticket leaks. Existing downloaded copies remain playable. Signing out stops sync and removes automatic account pairings while preserving offline files.
 
 ## Mix Mode Studio
 

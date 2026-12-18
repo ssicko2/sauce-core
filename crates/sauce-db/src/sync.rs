@@ -64,7 +64,8 @@ impl SauceDb {
             (peer_endpoint_id,device_name,role,pair_secret,last_addr_json,last_seen_at,auto_sync)
             VALUES (?1,?2,?3,?4,?5,?6,?7)
             ON CONFLICT(peer_endpoint_id) DO UPDATE SET
-            device_name=?2,role=?3,pair_secret=?4,last_addr_json=?5,last_seen_at=?6,auto_sync=?7",
+            device_name=?2,role=?3,pair_secret=?4,last_addr_json=?5,last_seen_at=?6,
+            auto_sync=CASE WHEN sync_peers.pair_secret IS NULL THEN ?7 ELSE sync_peers.auto_sync END",
             params![
                 peer.peer_endpoint_id,
                 peer.device_name,
@@ -131,7 +132,7 @@ impl SauceDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn write_stems(conn: &rusqlite::Connection, id: &str, stems: &[Stem]) -> Result<()> {
+    pub(crate) fn write_stems(conn: &rusqlite::Connection, id: &str, stems: &[Stem]) -> Result<()> {
         conn.execute("DELETE FROM stems WHERE sauce_id=?1", [id])?;
         for stem in stems {
             conn.execute(
@@ -169,7 +170,11 @@ impl SauceDb {
                 SauceAsset::from_row,
             )
             .optional()?;
-        if a.source != AssetSource::Synced
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE sauce_id=?1 AND source_drop_id IS NOT NULL)",
+            [&a.sauce_id],
+            |r| r.get::<_, bool>(0),
+        )? || a.source != AssetSource::Synced
             || a.version < 1
             || current.as_ref() != expected
             || expected.is_some_and(|old| old.version > a.version)

@@ -13,6 +13,7 @@ struct AppearanceView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    AccountSettingsCard()
                     VStack(alignment: .leading, spacing: 16) {
                         Label("Appearance", systemImage: "circle.lefthalf.filled").font(.headline)
                         Picker("Appearance", selection: $settings.themeMode) {

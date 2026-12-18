@@ -45,4 +45,42 @@ enum KeychainKeyStore {
         try check(result)
         return key
     }
+
+    // Keep sessions separate from the device identity, scoped to the issuer.
+    private static func sessionQuery(_ issuer: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.sauceproject.sauce.account",
+         kSecAttrAccount as String: issuer]
+    }
+
+    static func session(for issuer: String) throws -> AccountSession? {
+        var query = sessionQuery(issuer)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = result as? Data else { throw AccountError.message("Could not read the saved account.") }
+        return try JSONDecoder().decode(AccountSession.self, from: data)
+    }
+
+    static func saveSession(_ session: AccountSession?, for issuer: String) throws {
+        var query = sessionQuery(issuer)
+        guard let session else {
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+            return
+        }
+        let data = try JSONEncoder().encode(session)
+        let update = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            query[kSecValueData as String] = data
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            try check(SecItemAdd(query as CFDictionary, nil))
+        } else {
+            try check(status)
+        }
+    }
 }

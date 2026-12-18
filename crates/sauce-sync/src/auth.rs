@@ -17,6 +17,8 @@ const TTL: Duration = Duration::from_secs(600);
 
 #[derive(Serialize, Deserialize)]
 struct Ticket {
+    #[serde(default)]
+    account: bool,
     endpoint_addr: EndpointAddr,
     device_name: String,
     role: Role,
@@ -24,6 +26,7 @@ struct Ticket {
 }
 
 pub(crate) struct Invitation {
+    pub account: bool,
     key: Key,
     created: Instant,
 }
@@ -48,6 +51,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub fn same_credential(&self, other: &Self) -> bool {
+        self.credential == other.credential
+    }
+
     fn new(conn: Connection, peer: &StoredPeer) -> Result<Self> {
         Ok(Self {
             conn,
@@ -74,31 +81,53 @@ fn label(id: EndpointId, role: Role) -> String {
     format!("peer/{id}/{}", role.name())
 }
 
+// An account invitation can enroll multiple endpoints during its short TTL.
+// Each pair persists a distinct credential, never the reusable invitation.
+fn pair_key(key: &Key, issuer: EndpointId, recipient: EndpointId, account: bool) -> Key {
+    if !account {
+        return key.clone();
+    }
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher
+        .update(b"sauce/account-pair/v1")
+        .update(issuer.as_bytes())
+        .update(recipient.as_bytes());
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
 impl Inner {
-    pub fn ticket(&self) -> Result<String> {
+    pub fn ticket(&self, account: bool) -> Result<String> {
         self.check()?;
-        if !self.role.sends() {
+        if !account && !self.role.sends() {
             return Err(SyncError::Invalid("only senders can issue tickets"));
         }
-        let key = random_key()?;
+        let mut pending = lock(&self.invitations)?;
+        pending.retain(|_, inv| inv.created.elapsed() < TTL);
+        let existing = pending.values().find(|inv| account && inv.account);
+        let key = if let Some(inv) = existing {
+            inv.key.clone()
+        } else {
+            if pending.len() >= 64 {
+                return Err(SyncError::Invalid("too many pending invitations"));
+            }
+            let key = random_key()?;
+            pending.insert(
+                blake3::hash(&key[..]).to_string(),
+                Invitation {
+                    account,
+                    key: key.clone(),
+                    created: Instant::now(),
+                },
+            );
+            key
+        };
         let ticket = Ticket {
+            account,
             endpoint_addr: self.addr(),
             device_name: self.name.clone(),
             role: self.role,
             pair_secret: B64.encode(&key[..]),
         };
-        let mut pending = lock(&self.invitations)?;
-        pending.retain(|_, inv| inv.created.elapsed() < TTL);
-        if pending.len() >= 64 {
-            return Err(SyncError::Invalid("too many pending invitations"));
-        }
-        pending.insert(
-            blake3::hash(&key[..]).to_string(),
-            Invitation {
-                key,
-                created: Instant::now(),
-            },
-        );
         Ok(format!(
             "{PREFIX}{}",
             B64.encode(serde_json::to_vec(&ticket)?)
@@ -144,6 +173,12 @@ impl Inner {
         };
         let db = lock(&self.db)?;
         self.check()?;
+        if db
+            .paired_peer(&peer.peer_endpoint_id)?
+            .is_some_and(|p| !p.auto_sync)
+        {
+            return Err(SyncError::Unauthorized);
+        }
         db.save_peer(&peer)?;
         Ok(peer)
     }
@@ -152,16 +187,19 @@ impl Inner {
         self.check()?;
         let id = conn.remote_id();
         if let Some(ticket) = &h.invitation {
-            if !self.role.sends() || !h.role.receives() {
-                return Err(SyncError::Unauthorized);
-            }
             let mut pending = lock(&self.invitations)?;
             let invitation = pending
                 .get(ticket)
                 .filter(|inv| inv.created.elapsed() < TTL)
                 .ok_or(SyncError::Ticket)?;
-            verify(conn, h, &invitation.key)?;
-            let key = pending.remove(ticket).unwrap().key;
+            if !invitation.account && (!self.role.sends() || !h.role.receives()) {
+                return Err(SyncError::Unauthorized);
+            }
+            let key = pair_key(&invitation.key, self.endpoint.id(), id, invitation.account);
+            verify(conn, h, &key)?;
+            if !invitation.account {
+                pending.remove(ticket);
+            }
             drop(pending);
             return Ok((self.enroll(h, &key)?, key));
         }
@@ -240,13 +278,13 @@ impl Inner {
 
     pub async fn redeem(&self, raw: &str) -> Result<(Session, PairedPeer)> {
         self.check()?;
-        if !self.role.receives() || raw.len() > 16384 {
+        if raw.len() > 16384 {
             return Err(SyncError::Ticket);
         }
         let encoded = raw.trim().strip_prefix(PREFIX).ok_or(SyncError::Ticket)?;
         let bytes = B64.decode(encoded).map_err(|_| SyncError::Ticket)?;
         let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| SyncError::Ticket)?;
-        if !ticket.role.sends()
+        if (!ticket.account && (!ticket.role.sends() || !self.role.receives()))
             || ticket.endpoint_addr.id == self.endpoint.id()
             || !valid_name(&ticket.device_name)
         {
@@ -262,6 +300,32 @@ impl Inner {
         let mut key = Key::default();
         key.copy_from_slice(&decoded);
         let token = blake3::hash(&key[..]).to_string();
+        let id = ticket.endpoint_addr.id;
+        let key = pair_key(&key, id, self.endpoint.id(), ticket.account);
+        let existing = lock(&self.db)?.paired_peer(&id.to_string())?;
+        if let Some(peer) = existing {
+            let stored = self.peer_key(&peer, id)?;
+            if peer.role == ticket.role.name()
+                && blake3::hash(&stored[..]) == blake3::hash(&key[..])
+            {
+                // A spent invitation can refresh hints only by proving the
+                // existing credential on a fresh endpoint-authenticated session.
+                let session = self.dial(ticket.endpoint_addr, &peer).await?;
+                let refreshed = lock(&self.db)?
+                    .paired_peer(&id.to_string())?
+                    .ok_or(SyncError::Unauthorized)?;
+                return Ok((
+                    session,
+                    PairedPeer {
+                        peer_endpoint_id: refreshed.peer_endpoint_id,
+                        device_name: refreshed.device_name,
+                        role: ticket.role,
+                        auto_sync: refreshed.auto_sync,
+                        last_seen_at: refreshed.last_seen_at,
+                    },
+                ));
+            }
+        }
         let (conn, h) = self
             .handshake(ticket.endpoint_addr, &key, ticket.role, Some(token))
             .await?;

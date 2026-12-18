@@ -25,6 +25,9 @@ extension FfiSauceAsset {
 
 struct LibraryView: View {
     @EnvironmentObject private var store: SauceAppStore
+    @EnvironmentObject private var account: AccountSyncController
+    @EnvironmentObject private var sync: SyncController
+    @State private var shared = false
     @Environment(\.signature) private var signature
     @State private var picking = false
     @State private var folderMode = false
@@ -36,10 +39,15 @@ struct LibraryView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ScreenHeading(title: "Library")
-                    actions
-                    PlaylistsView()
-                    search
-                    tracks
+                    librarySwitcher
+                    if shared {
+                        sharedDrops
+                    } else {
+                        actions
+                        PlaylistsView()
+                        search
+                        tracks
+                    }
                 }
                 .padding(.horizontal, 20).padding(.bottom, 24)
             }
@@ -59,6 +67,67 @@ struct LibraryView: View {
             case .failure(let error):
                 store.message = error.localizedDescription
             }
+        }
+    }
+
+    private var librarySwitcher: some View {
+        HStack(spacing: 4) {
+            ForEach([false, true], id: \.self) { showShared in
+                let selected = shared == showShared
+                Button { shared = showShared } label: {
+                    HStack(spacing: 7) {
+                        Text(showShared ? "Shared" : "My Library").font(.subheadline.bold())
+                        if showShared && !store.sharedCollections.isEmpty {
+                            Text("\(store.sharedCollections.count)").font(.caption2.bold().monospacedDigit())
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                                .background(.primary.opacity(0.13), in: Capsule())
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .foregroundStyle(selected ? signature.onAccentText : Ink.secondary)
+                    .background(selected ? signature.accent : Color.clear, in: Capsule())
+                }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }.padding(4).background(Ink.recessed, in: Capsule())
+    }
+
+    @ViewBuilder private var sharedDrops: some View {
+        AccountFeedback()
+        if store.sharedCollections.isEmpty {
+            VStack(spacing: 14) {
+                Image(systemName: "person.2.fill").font(.largeTitle)
+                Text("Shared with you").font(.title2.bold())
+                Text("Redeem an Extra Key or accept an @handle invite in Sync. Downloaded mixes play offline.")
+                    .font(.subheadline).foregroundStyle(Ink.secondary).multilineTextAlignment(.center)
+                Button("Open Sync") { store.tab = .sync }.buttonStyle(ActionStyle(light: true))
+            }.padding(20).obsidianPanel()
+        }
+        ForEach(store.sharedCollections) { collection in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(collection.drop.title).font(.title3.bold())
+                        Text("@\(collection.drop.ownerHandle) • v\(collection.drop.version)")
+                            .font(.caption.weight(.medium)).foregroundStyle(Ink.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        if account.session == nil { store.tab = .sync }
+                        else { Task { await account.syncShared(collection.id) } }
+                    } label: {
+                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.footnote.bold()).padding(.horizontal, 12).frame(height: 40)
+                            .background(Ink.recessed, in: Capsule())
+                    }.buttonStyle(.plain).disabled(account.busy || sync.busy)
+                }
+                if collection.tracks.isEmpty {
+                    Text("No tracks downloaded.").font(.subheadline).foregroundStyle(Ink.secondary)
+                }
+                ForEach(collection.tracks, id: \.sauceId) { asset in
+                    Divider()
+                    TrackRow(asset: asset, queue: collection.tracks)
+                }
+            }.padding(15).obsidianPanel()
         }
     }
 
@@ -113,8 +182,9 @@ struct LibraryView: View {
 
     @ViewBuilder private var tracks: some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let results = store.assets.filter { filter.includes($0) && $0.matches(term) }
-        if store.assets.isEmpty {
+        let personal = store.personalAssets
+        let results = personal.filter { filter.includes($0) && $0.matches(term) }
+        if personal.isEmpty {
             VStack(spacing: 12) {
                 Text(store.scanning ? "Finding music…" : "Your library starts here").font(.title3.bold())
                 Text("Import a track, link a folder in Files, or bring over your latest mix from your PC.")
@@ -161,7 +231,7 @@ struct TrackRow: View {
 
     var body: some View {
         let selected = store.current?.sauceId == asset.sauceId
-        Button { store.select(asset, within: queue) } label: {
+        Button { play() } label: {
             HStack(spacing: 14) {
                 Thumbnail(asset: asset)
                 VStack(alignment: .leading, spacing: 4) {
@@ -169,7 +239,8 @@ struct TrackRow: View {
                     Text(asset.displayArtist).font(.subheadline).lineLimit(1).foregroundStyle(Ink.secondary)
                     HStack(spacing: 5) {
                         Badge(text: "\(asset.formatLabel) · v\(asset.version)")
-                        if asset.source == .synced { Badge(text: "SYNCED", highlighted: true) }
+                        if store.sharedIDs.contains(asset.sauceId) { Badge(text: "SHARED", highlighted: true) }
+                        else if asset.source == .synced { Badge(text: "SYNCED", highlighted: true) }
                         if asset.lyricsMode == .synced { Badge(text: "LRC") }
                     }
                 }
@@ -186,8 +257,10 @@ struct TrackRow: View {
         .buttonStyle(.plain)
         .disabled(store.loadingID != nil || store.savingID == asset.sauceId)
         .contextMenu {
-            Button("Play Now", systemImage: "play.fill") { store.select(asset, within: queue) }
-            Button("Edit Track", systemImage: "pencil") { store.openEditor(asset) }
+            Button("Play Now", systemImage: "play.fill") { play() }
+            if !store.sharedIDs.contains(asset.sauceId) {
+                Button("Edit Track", systemImage: "pencil") { store.openEditor(asset) }
+            }
             Button("Add to Playlist", systemImage: "text.badge.plus") { addToList = true }
             Button(role: .destructive) {
                 confirmingRemoval = true
@@ -202,5 +275,10 @@ struct TrackRow: View {
         } message: {
             Text("Remove keeps the file. A later scan or sync can add it back. Delete File also deletes the original audio, associated lyrics file and stems, including in linked folders.")
         }
+    }
+
+    private func play() {
+        store.select(asset, within: queue)
+        if store.sharedIDs.contains(asset.sauceId) { store.tab = .player }
     }
 }

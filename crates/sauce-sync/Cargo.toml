@@ -13,6 +13,7 @@ iroh.workspace = true
 sauce-db.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
