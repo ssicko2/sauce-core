@@ -20,6 +20,59 @@ struct UserProfile: Codable, Identifiable {
     }
 }
 
+enum FeedFilter: String, CaseIterable {
+    case all = "All"
+    case collabDrops = "Collab Drops"
+    case mine = "Mine"
+}
+
+struct FeedPost: Decodable, Identifiable {
+    let id: String
+    let authorId: String
+    var authorHandle = "unknown"
+    var authorDisplayName = ""
+    let title: String
+    let artistCredit: String
+    let caption: String
+    let bpm: Int?
+    let musicalKey: String?
+    var audioUrl: String?
+    var coverUrl: String?
+    let durationSecs: Double
+    let collabDropId: String?
+    let collabExtraKey: String?
+    var likesCount: Int
+    var isLikedByMe = false
+    let createdAt: Date
+
+    // Author labels and the viewer's heart come from separate, batched reads.
+    private enum CodingKeys: String, CodingKey {
+        case id, authorId, title, artistCredit, caption, bpm, musicalKey, audioUrl, coverUrl
+        case durationSecs, collabDropId, collabExtraKey, likesCount, createdAt
+    }
+
+    var duration: Double { durationSecs.isFinite ? min(86_400, max(0, durationSecs)) : 0 }
+}
+
+struct CreateFeedPostRequest: Encodable {
+    let title: String
+    let artistCredit: String
+    let caption: String
+    let bpm: Int?
+    let musicalKey: String?
+    let audioUrl: String?
+    let coverUrl: String?
+    let durationSecs: Double
+    let collabDropId: String?
+    let collabExtraKey: String?
+    var authorId: String? = nil // Assigned by the backend from the authenticated session.
+}
+
+struct FeedLikeResult: Decodable {
+    let liked: Bool
+    let likesCount: Int
+}
+
 struct AccountDevice: Codable, Identifiable {
     let userId: String
     let deviceName: String
@@ -69,6 +122,8 @@ struct RemoteCollabDrop: Codable, Identifiable {
     let version: UInt32
     let isActive: Bool
     let updatedAt: Date
+    var expiresAt: Date? = nil
+    var canAttach: Bool { isActive && !extraKey.isEmpty && (expiresAt.map { $0 > Date() } ?? true) }
 }
 
 enum MemberStatus: String, Codable { case unclaimed, pending, accepted, declined, revoked }
@@ -118,12 +173,13 @@ struct SharedCollection: Identifiable {
 
 enum AccountError: LocalizedError {
     case unauthorized(String)
+    case feedRejected(String)
     case message(String)
     case confirmEmail
 
     var errorDescription: String? {
         switch self {
-        case .unauthorized(let message), .message(let message): return message
+        case .unauthorized(let message), .message(let message), .feedRejected(let message): return message
         case .confirmEmail: return "Check your email to confirm your account, then sign in."
         }
     }

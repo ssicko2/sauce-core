@@ -8,37 +8,7 @@ struct ContentView: View {
         ZStack {
             Ink.canvas.ignoresSafeArea()
             if store.ready {
-                TabView(selection: Binding(get: { store.tab }, set: { tab in
-                    if tab == .edit, let track = store.current, store.editorRequest?.trackID != track.sauceId {
-                        store.openEditor(track)
-                    } else {
-                        store.tab = tab
-                    }
-                })) {
-                    LibraryView()
-                        .toolbarBackground(Ink.chrome, for: .tabBar)
-                        .toolbarBackground(.visible, for: .tabBar)
-                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
-                        .tabItem { Label("Library", systemImage: "square.stack.fill") }
-                        .tag(SauceTab.library)
-                    PlayerView()
-                        .toolbarBackground(Ink.chrome, for: .tabBar)
-                        .toolbarBackground(.visible, for: .tabBar)
-                        .tabItem { Label("Player", systemImage: "waveform") }
-                        .tag(SauceTab.player)
-                    EditView()
-                        .toolbarBackground(Ink.chrome, for: .tabBar)
-                        .toolbarBackground(.visible, for: .tabBar)
-                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
-                        .tabItem { Label("Edit", systemImage: "square.and.pencil") }
-                        .tag(SauceTab.edit)
-                    SyncView()
-                        .toolbarBackground(Ink.chrome, for: .tabBar)
-                        .toolbarBackground(.visible, for: .tabBar)
-                        .safeAreaInset(edge: .bottom, spacing: 0) { MiniPlayer() }
-                        .tabItem { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
-                        .tag(SauceTab.sync)
-                }
+                NavigationChrome()
             } else if let problem = store.startupError {
                 VStack(spacing: 16) {
                     Text("Couldn’t open sauce.").font(.title2.bold())
@@ -53,38 +23,45 @@ struct ContentView: View {
             }
         }
         .foregroundStyle(Ink.primary)
+        .sheet(isPresented: $store.showingEditor) {
+            EditView()
+                .foregroundStyle(Ink.primary)
+                .presentationDetents([.large])
+                .modifier(LibraryFeedback(editor: true))
+        }
         .sheet(item: $store.bounce) { bounce in MixResultSheet(bounce: bounce) }
         .sheet(item: $store.stemShare) { share in StemShareSheet(files: share.files) }
-        .overlay(alignment: .top) {
-            if let text = store.toast {
-                Label(text, systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.bold()).padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
-                    .padding(.top, 8).transition(.move(edge: .top).combined(with: .opacity))
-                    .allowsHitTesting(false)
-            }
-        }
-        .animation(.easeInOut(duration: 0.22), value: store.toast)
-        // Native scroll views can underlap a hidden navigation bar. Keep
-        // the system indicators on a solid canvas, including during bounce.
-        .overlay {
-            GeometryReader { bounds in
-                let top = bounds.safeAreaInsets.top
-                Ink.canvas.frame(height: top).offset(y: -top)
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-        .alert("sauce.", isPresented: Binding(get: { store.message != nil },
-                                              set: { if !$0 { store.message = nil } })) {
-            Button("OK") { store.message = nil }
-        } message: { Text(store.message ?? "") }
+        .modifier(LibraryFeedback(editor: false))
     }
 }
 
-private struct MiniPlayer: View {
+private struct LibraryFeedback: ViewModifier {
+    @EnvironmentObject private var store: SauceAppStore
+    let editor: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                if editor == store.showingEditor, let text = store.toast {
+                    Label(text, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.bold()).padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.18), radius: 12, y: 6)
+                        .padding(.top, editor ? 64 : 8).transition(.move(edge: .top).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeInOut(duration: 0.22), value: store.toast)
+            .alert("sauce.", isPresented: Binding(get: { editor == store.showingEditor && store.message != nil },
+                                                  set: { if !$0 { store.message = nil } })) {
+                Button("OK") { store.message = nil }
+            } message: { Text(store.message ?? "") }
+    }
+}
+
+struct MiniPlayer: View {
     @Environment(\.signature) private var signature
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var clock: PlaybackClock
 
@@ -93,7 +70,7 @@ private struct MiniPlayer: View {
             HStack(spacing: 6) {
                 Button { store.tab = .player } label: {
                     HStack(spacing: 12) {
-                        Artwork(image: store.cover, radius: 8).frame(width: 44, height: 44)
+                        Artwork(image: store.cover, radius: 10).frame(width: 40, height: 40)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(track.displayTitle).font(.subheadline.bold())
                             Text(track.displayArtist).font(.caption).foregroundStyle(Ink.secondary)
@@ -106,27 +83,26 @@ private struct MiniPlayer: View {
                     Image(systemName: store.playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel(store.playing ? "Pause" : "Play")
-                Button { store.send(.next) } label: {
-                    Image(systemName: "forward.fill").frame(width: 44, height: 44)
+                if sizeClass != .regular {
+                    Button { store.send(.next) } label: {
+                        Image(systemName: "forward.fill").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Next track")
                 }
-                .accessibilityLabel("Next track")
             }
             .buttonStyle(.plain)
-            .padding(10)
-            .background(.ultraThinMaterial)
+            .padding(.horizontal, 10).padding(.vertical, 6)
             .overlay(alignment: .bottom) {
                 if let state = clock.snapshot {
                     GeometryReader { proxy in
-                        signature.accent.frame(width: proxy.size.width * CGFloat(min(1, state.positionSecs / max(0.01, state.durationSecs))))
+                        let fraction = state.positionSecs / max(0.01, state.durationSecs)
+                        signature.accent.frame(width: proxy.size.width * CGFloat(max(0, min(1, fraction))))
                     }
                     .frame(height: 2)
                     .padding(.horizontal, 14)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Ink.canvas.opacity(0.94))
+            .floatingChrome(radius: 20)
         }
     }
 }

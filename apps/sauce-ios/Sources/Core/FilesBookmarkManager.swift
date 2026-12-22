@@ -37,17 +37,27 @@ actor FilesBookmarkManager {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    static func withScopedAccess<T>(for path: String, _ work: () throws -> T) rethrows -> T {
+    private static func openGrant(for path: String) -> URL? {
         for data in bookmarks {
             var stale = false
             guard let url = try? resolve(data, stale: &stale) else { continue }
-            let granted = url.startAccessingSecurityScopedResource()
-            defer { if granted { url.stopAccessingSecurityScopedResource() } }
-            if granted && canonical(URL(fileURLWithPath: path)).hasPrefix(canonical(url) + "/") {
-                return try work()
-            }
+            guard url.startAccessingSecurityScopedResource() else { continue }
+            if canonical(URL(fileURLWithPath: path)).hasPrefix(canonical(url) + "/") { return url }
+            url.stopAccessingSecurityScopedResource()
         }
+        return nil
+    }
+
+    static func withScopedAccess<T>(for path: String, _ work: () throws -> T) rethrows -> T {
+        let grant = openGrant(for: path)
+        defer { grant?.stopAccessingSecurityScopedResource() }
         return try work()
+    }
+
+    static func withScopedExport<T>(for path: String, _ work: () async throws -> T) async rethrows -> T {
+        let grant = openGrant(for: path)
+        defer { grant?.stopAccessingSecurityScopedResource() }
+        return try await work()
     }
 
     // A full outgoing manifest can read tracks in several linked folders.

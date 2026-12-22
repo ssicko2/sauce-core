@@ -23,4 +23,10 @@ protocol AccountBackendProtocol {
                           deviceNodeId: String) async throws -> AcceptedCollabDrop
     func declineCollabDrop(session: AccountSession, dropId: String) async throws
     func listIncomingDrops(session: AccountSession) async throws -> [IncomingCollabDropItem]
+    func listFeedPosts(session: AccountSession?, filter: FeedFilter, limit: Int, offset: Int) async throws -> [FeedPost]
+    func uploadFeedMedia(session: AccountSession, objectPath: String, data: Data, contentType: String) async throws -> String
+    func removeFeedMedia(session: AccountSession, urls: [String]) async throws
+    func createFeedPost(session: AccountSession, request: CreateFeedPostRequest) async throws -> FeedPost
+    func deleteFeedPost(session: AccountSession, postId: String) async throws
+    func toggleFeedLike(session: AccountSession, postId: String) async throws -> FeedLikeResult
 }

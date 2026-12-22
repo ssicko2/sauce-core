@@ -5,71 +5,122 @@ struct MixStudioView: View {
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var clock: PlaybackClock
     @Environment(\.signature) private var signature
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
-        ScrollView {
+        GeometryReader { bounds in
             if let state = clock.snapshot {
-                VStack(spacing: 16) {
-                    deck(state)
-                    WaveformTimelineView(track: track, snapshot: state)
-                    EqCurveView(gains: state.dsp.eqGainsDb, rate: store.outputRate)
-                    RotaryRack(snapshot: state)
-                    SpeedControls(params: state.timePitch)
-                    StemsMixerView(snapshot: state)
-                    exportButton
+                Group {
+                    if sizeClass == .regular {
+                        studio(state, size: bounds.size)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 16) {
+                                modeControls
+                                compactDeck
+                                effects(state)
+                                WaveformTimelineView(track: track, snapshot: state)
+                                rack(state)
+                            }
+                            .padding(.horizontal, 16).padding(.bottom, 28).padding(.top, 12)
+                        }.scrollIndicators(.hidden)
+                    }
                 }
                 .disabled(store.loadingID != nil)
                 .id(track.sauceId)
-                .padding(.horizontal, 16).padding(.bottom, 28).padding(.top, 12)
             }
         }
-        .scrollIndicators(.hidden)
         .clipped()
     }
 
-    private func deck(_ state: FfiPlaybackSnapshot) -> some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 12) {
-                Button { store.mixMode = false } label: {
-                    HStack {
-                        Circle().fill(signature.onAccentText).frame(width: 6, height: 6)
-                            .shadow(color: signature.onAccentText, radius: 4)
-                        Text("MIX MODE")
+    private func studio(_ state: FfiPlaybackSnapshot, size: CGSize) -> some View {
+        let inset: CGFloat = size.width < 720 ? 12 : 20
+        let available = max(0, size.width - 3 * inset)
+        let deckWidth = max(250, available * 0.42)
+        let record = min(deckWidth - 12, max(188, size.height - 580), 360)
+        return HStack(alignment: .top, spacing: inset) {
+            ScrollView {
+                VStack(spacing: 14) {
+                    modeControls
+                    VinylDiscView().frame(width: record, height: record)
+                        .background { EdgeBacklight() }
+                    VStack(spacing: 4) {
+                        Text(track.displayTitle).font(.title3.bold()).lineLimit(1)
+                        Text(track.displayArtist).font(.subheadline).foregroundStyle(Ink.secondary).lineLimit(1)
                     }
-                }.buttonStyle(StagePill(active: true))
-                Button { store.mixMode = false } label: { Label("EXIT MIX", systemImage: "xmark") }
-                    .buttonStyle(StagePill())
+                    Transport(condensed: true)
+                    WaveformTimelineView(track: track, snapshot: state)
+                }.padding(.vertical, 16)
             }
-            HStack(spacing: 20) {
-                VinylDiscView().frame(width: 126, height: 126)
-                    .background { EdgeBacklight() }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(track.displayTitle).font(.title3.bold()).lineLimit(2)
-                    Text(track.displayArtist).font(.subheadline).foregroundStyle(Ink.secondary).lineLimit(1)
-                    HStack(spacing: 12) {
-                        Button { store.send(.toggle) } label: {
-                            Image(systemName: store.playing ? "pause.fill" : "play.fill")
-                                .frame(width: 46, height: 46).foregroundStyle(signature.onAccentText)
-                                .background(signature.accent, in: Circle())
-                        }.accessibilityLabel(store.playing ? "Pause" : "Play")
-                        Button { store.send(.next) } label: {
-                            Image(systemName: "forward.fill").frame(width: 44, height: 44)
-                        }.accessibilityLabel("Next track")
-                    }.buttonStyle(.plain)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+            .frame(width: deckWidth)
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
+            ScrollView {
+                VStack(spacing: 16) {
+                    effects(state)
+                    rack(state)
+                }.padding(.top, 16).padding(.bottom, 28)
             }
-            HStack {
-                Button { store.editDSP { $0.enabled.toggle() } } label: {
-                    HStack {
-                        Circle().fill(state.dsp.enabled ? Ink.active : Ink.muted).frame(width: 7, height: 7)
-                        Text(state.dsp.enabled ? "ACTIVE" : "BYPASS")
-                    }
-                }.accessibilityLabel("Bypass effects")
-                Text("FX").smallLabel()
-                Spacer()
-                Button("RESET") { store.resetMix() }
-            }.buttonStyle(SmallPill())
+            .frame(maxWidth: .infinity)
         }
+        .padding(.horizontal, inset)
+    }
+
+    @ViewBuilder private func rack(_ state: FfiPlaybackSnapshot) -> some View {
+        EqCurveView(gains: state.dsp.eqGainsDb, rate: store.outputRate)
+        RotaryRack(snapshot: state)
+        SpeedControls(params: state.timePitch)
+        StemsMixerView(snapshot: state)
+        exportButton
+    }
+
+    private var modeControls: some View {
+        HStack(spacing: 12) {
+            Button { store.mixMode = false } label: {
+                HStack {
+                    Circle().fill(signature.onAccentText).frame(width: 6, height: 6)
+                        .shadow(color: signature.onAccentText, radius: 4)
+                    Text("MIX MODE")
+                }
+            }.buttonStyle(StagePill(active: true))
+            Button { store.mixMode = false } label: { Label("EXIT MIX", systemImage: "xmark") }
+                .buttonStyle(StagePill())
+        }
+    }
+
+    private var compactDeck: some View {
+        HStack(spacing: 20) {
+            VinylDiscView().frame(width: 126, height: 126)
+                .background { EdgeBacklight() }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(track.displayTitle).font(.title3.bold()).lineLimit(2)
+                Text(track.displayArtist).font(.subheadline).foregroundStyle(Ink.secondary).lineLimit(1)
+                HStack(spacing: 12) {
+                    Button { store.send(.toggle) } label: {
+                        Image(systemName: store.playing ? "pause.fill" : "play.fill")
+                            .frame(width: 46, height: 46).foregroundStyle(signature.onAccentText)
+                            .background(signature.accent, in: Circle())
+                    }.accessibilityLabel(store.playing ? "Pause" : "Play")
+                    Button { store.send(.next) } label: {
+                        Image(systemName: "forward.fill").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Next track")
+                }.buttonStyle(.plain)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func effects(_ state: FfiPlaybackSnapshot) -> some View {
+        HStack {
+            Button { store.editDSP { $0.enabled.toggle() } } label: {
+                HStack {
+                    Circle().fill(state.dsp.enabled ? Ink.active : Ink.muted).frame(width: 7, height: 7)
+                    Text(state.dsp.enabled ? "ACTIVE" : "BYPASS")
+                }
+            }.accessibilityLabel("Bypass effects")
+            Text("FX").smallLabel()
+            Spacer()
+            Button("RESET") { store.resetMix() }
+        }.buttonStyle(SmallPill())
     }
 
     private var exportButton: some View {

@@ -12,7 +12,7 @@ actor CoverCache {
     func removeAll() { images.removeAllObjects() }
 
     func invalidate(_ id: String) {
-        for size in [160, 1100] { images.removeObject(forKey: "\(id)-\(size)" as NSString) }
+        for size in [160, 1080, 1100] { images.removeObject(forKey: "\(id)-\(size)" as NSString) }
     }
 
     private final class Entry: NSObject {

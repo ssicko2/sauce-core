@@ -17,7 +17,7 @@ struct LyricsOverlayView: View {
                 Spacer()
                 Button { isPresented = false } label: {
                     Image(systemName: "chevron.down").frame(width: 44, height: 44)
-                        .background(.white.opacity(0.12), in: Circle())
+                        .background(Ink.recessed, in: Circle())
                 }.buttonStyle(.plain).accessibilityLabel("Close lyrics")
             }
             .padding(22)
@@ -47,19 +47,20 @@ struct LyricsOverlayView: View {
                 VStack(spacing: 18) {
                     Image(systemName: "quote.bubble").font(.largeTitle)
                     Text("No lyrics yet").font(.title2.bold())
-                    Button("Add or Fetch Lyrics") {
-                        isPresented = false
-                        store.openEditor(track, lyrics: true)
-                    }.buttonStyle(ActionStyle(light: true))
+                    if !store.sharedIDs.contains(track.sauceId) {
+                        Button("Add or Fetch Lyrics") {
+                            isPresented = false
+                            store.openEditor(track, lyrics: true)
+                        }.buttonStyle(ActionStyle(light: true))
+                    }
                 }.padding(36)
                 Spacer()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(.white)
-        .background(.black.opacity(0.48))
+        .foregroundStyle(Ink.primary)
+        .background(Ink.glass.opacity(0.88))
         .background(.ultraThinMaterial)
-        .environment(\.colorScheme, .dark)
     }
 
     private func timed(_ lines: [FfiLyricsLine], position: Double) -> some View {
@@ -76,7 +77,7 @@ struct LyricsOverlayView: View {
                                 Text(line.text)
                                     .font(.system(size: 24, weight: .bold)).multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .foregroundStyle(.white.opacity(active == index ? 1 : 0.43))
+                                    .foregroundStyle(active == index ? Ink.primary : Ink.secondary.opacity(0.8))
                                     .shadow(color: active == index ? signature.accent.opacity(0.48) : .clear, radius: 10)
                                     .animation(.easeInOut(duration: 0.2), value: active == index)
                                     .contentShape(Rectangle())

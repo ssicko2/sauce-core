@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import UIKit
 
-enum SauceTab: Hashable { case library, player, edit, sync }
+enum SauceTab: Hashable { case feed, library, player, sync }
 
 struct EditorRequest: Identifiable {
     let id = UUID()
@@ -73,6 +73,8 @@ enum LibraryAction {
 @MainActor
 final class SauceAppStore: ObservableObject {
     @Published var tab: SauceTab = .library
+    @Published var showingEditor = false
+    @Published var importingAudio = false
     @Published var message: String?
     @Published private(set) var ready = false
     @Published private(set) var startupError: String?
@@ -116,6 +118,7 @@ final class SauceAppStore: ObservableObject {
     let clock = PlaybackClock()
     let sync = SyncController()
     let account = AccountSyncController()
+    lazy var feed = FeedController(store: self)
     private let covers = CoverCache()
     private let palettes = CoverPaletteExtractor()
     private var queue = [String]()
@@ -155,7 +158,10 @@ final class SauceAppStore: ObservableObject {
             refreshStemCacheSummary()
             files = FilesBookmarkManager(documents: documents, core: bridge)
             let host = AudioHostEngine(core: bridge)
-            host.onCommand = { [weak self] in self?.send($0) }
+            host.onCommand = { [weak self] command in
+                self?.feed.stopPreview()
+                self?.send(command)
+            }
             host.onError = { [weak self] in self?.message = $0.localizedDescription }
             audio = host
             clock.snapshot = bridge.getPlaybackSnapshot()
@@ -211,6 +217,13 @@ final class SauceAppStore: ObservableObject {
         return await covers.image(for: asset, pixels: 160, core: core)
     }
 
+    func prepareFeedMedia(_ asset: FfiSauceAsset, start: Double, duration: Double?) async throws -> FeedMedia {
+        guard let core, personalAssets.contains(where: {
+            $0.sauceId == asset.sauceId && $0.filePath == asset.filePath && $0.blake3Hash == asset.blake3Hash
+        }) else { throw AccountError.message("This track changed. Select it again in My Library.") }
+        return try await FeedAudioExporter.prepare(asset, start: start, duration: duration, core: core, covers: covers)
+    }
+
     private func apply(_ snapshot: LibrarySnapshot) {
         sharedCollections = snapshot.shared
         sharedIDs = Set(snapshot.shared.flatMap { $0.tracks.map(\.sauceId) })
@@ -244,6 +257,7 @@ final class SauceAppStore: ObservableObject {
 
     private func load(_ asset: FfiSauceAsset, audition: Bool = false) {
         guard let core, loadingID == nil, savingID != asset.sauceId, !changingLibrary, !stemFilesBusy else { return }
+        feed.stopPreview()
         send(.pause)
         loadingID = asset.sauceId
         playAfterLoad = true
@@ -311,6 +325,7 @@ final class SauceAppStore: ObservableObject {
             switch command {
             case .toggle: send(playing ? .pause : .play)
             case .play:
+                feed.stopPreview()
                 if loadingID != nil { playAfterLoad = true; return }
                 guard current != nil else {
                     if let first = assets.first { select(first) }
@@ -429,7 +444,7 @@ final class SauceAppStore: ObservableObject {
 extension SauceAppStore {
     func openEditor(_ asset: FfiSauceAsset, lyrics: Bool = false) {
         editorRequest = EditorRequest(trackID: asset.sauceId, lyrics: lyrics)
-        tab = .edit
+        showingEditor = true
     }
 
     private func showToast(_ text: String) {

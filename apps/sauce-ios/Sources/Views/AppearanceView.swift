@@ -22,6 +22,7 @@ struct AppearanceView: View {
                             }
                         }.pickerStyle(.segmented)
                         Toggle("Dynamic Cover Accent", isOn: $settings.dynamicCoverAccent)
+                            .tint(Ink.active)
                         Text("Adapts to cover art • Off = Crisp White + Multicolor Glow")
                             .font(.caption).foregroundStyle(Ink.secondary)
                     }.studioGlass()
@@ -32,6 +33,7 @@ struct AppearanceView: View {
                             .frame(maxWidth: .infinity)
                             .allowsHitTesting(false)
                         Toggle("Always Show Vinyl", isOn: $settings.alwaysShowVinyl)
+                            .tint(Ink.active)
                         Divider()
                         Picker("Vinyl Finish", selection: $settings.vinylStyle) {
                             ForEach(VinylStyle.allCases, id: \.self) { style in

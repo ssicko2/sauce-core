@@ -47,7 +47,8 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
     }
 
     private func request(_ path: String, _ method: String = "GET", token: String? = nil,
-                         query: [String: String] = [:], body: Data? = nil, prefer: String? = nil) async throws -> Data {
+                         query: [String: String] = [:], body: Data? = nil, prefer: String? = nil,
+                         uploadType: String? = nil) async throws -> Data {
         let root = try config.root()
         var parts = URLComponents(url: root, resolvingAgainstBaseURL: false)
         parts?.path = path
@@ -55,13 +56,22 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
         guard let url = parts?.url else { throw AccountError.message("Invalid account URL.") }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.httpBody = body
         req.setValue(config.anonKey, forHTTPHeaderField: "apikey")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let prefer { req.setValue(prefer, forHTTPHeaderField: "Prefer") }
-        let (data, response) = try await Self.client.data(for: req)
+        let data: Data
+        let response: URLResponse
+        if let uploadType, let body {
+            req.setValue(uploadType, forHTTPHeaderField: "Content-Type")
+            req.setValue("true", forHTTPHeaderField: "x-upsert")
+            req.timeoutInterval = 120
+            (data, response) = try await Self.client.upload(for: req, from: body)
+        } else {
+            if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+            req.httpBody = body
+            (data, response) = try await Self.client.data(for: req)
+        }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200..<300).contains(http.statusCode) else {
             let failure: Failure? = try? decode(data)
@@ -69,6 +79,9 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
             let detail = [main, failure?.hint].compactMap { $0 }.joined(separator: " ")
             let text = detail.isEmpty ? "Account request failed (HTTP \(http.statusCode))." : String(detail.prefix(320))
             if http.statusCode == 401 { throw AccountError.unauthorized(text) }
+            if path == "/rest/v1/feed_posts", method == "POST", (400...499).contains(http.statusCode) {
+                throw AccountError.feedRejected(text)
+            }
             throw AccountError.message(text)
         }
         return data
@@ -125,10 +138,17 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
         _ = try? await request("/auth/v1/logout", "POST", token: accessToken, query: ["scope": "local"])
     }
 
-    private func rows<Row: Decodable>(_ table: String, _ session: AccountSession,
+    private func rows<Row: Decodable>(_ table: String, _ session: AccountSession?,
                                       _ query: [String: String]) async throws -> [Row] {
-        let data = try await request("/rest/v1/" + table, token: session.accessToken, query: query)
-        return try decode(data)
+        let path = "/rest/v1/" + table
+        do {
+            let data = try await request(path, token: session?.accessToken ?? config.anonKey, query: query)
+            return try decode(data)
+        } catch AccountError.unauthorized(_) where session == nil {
+            // Some gateways validate every Bearer as a JWT. Publishable keys
+            // also support anonymous reads with just the apikey header.
+            return try decode(await request(path, query: query))
+        }
     }
 
     private func first<Row: Decodable>(_ data: Data) throws -> Row {
@@ -204,19 +224,23 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
     }
 
     // Avoid the two competing profiles foreign keys. Keep each URL small.
-    private func batch<Row: Decodable>(_ table: String, _ session: AccountSession, _ ids: [String],
-                                       select: String) async throws -> [Row] {
+    private func batch<Row: Decodable>(_ table: String, _ session: AccountSession?, _ ids: [String],
+                                       select: String, column: String = "id",
+                                       filters: [String: String] = [:]) async throws -> [Row] {
         let unique = Array(Set(ids))
         var result: [Row] = []
         for offset in stride(from: 0, to: unique.count, by: 40) {
             let group = unique.dropFirst(offset).prefix(40).joined(separator: ",")
-            let page: [Row] = try await rows(table, session, ["id": "in.(\(group))", "select": select])
+            var query = filters
+            query[column] = "in.(\(group))"
+            query["select"] = select
+            let page: [Row] = try await rows(table, session, query)
             result += page
         }
         return result
     }
 
-    private func profiles(_ ids: [String], _ session: AccountSession) async throws -> [String: UserProfile] {
+    private func profiles(_ ids: [String], _ session: AccountSession?) async throws -> [String: UserProfile] {
         let list: [UserProfile] = try await batch("profiles", session, ids, select: "id,handle,display_name")
         return Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
@@ -305,5 +329,102 @@ struct SupabaseAccountBackend: AccountBackendProtocol {
                 trackManifest: drop.trackManifest, version: drop.version, memberStatus: link.status)
             return IncomingCollabDropItem(preview: preview)
         }
+    }
+}
+
+extension SupabaseAccountBackend {
+    func listFeedPosts(session: AccountSession?, filter: FeedFilter, limit: Int, offset: Int) async throws -> [FeedPost] {
+        var query = ["select": "*", "order": "created_at.desc", "limit": String(limit), "offset": String(offset)]
+        switch filter {
+        case .all: break
+        case .collabDrops: query["collab_extra_key"] = "not.is.null"
+        case .mine:
+            guard let session else { return [] }
+            query["author_id"] = "eq." + session.userId.lowercased()
+        }
+        let posts: [FeedPost] = try await rows("feed_posts", session, query)
+        guard !posts.isEmpty else { return [] }
+        let authors = try await profiles(posts.map(\.authorId), session)
+        var liked = Set<String>()
+        if let session {
+            struct Like: Decodable { let postId: String }
+            let likes: [Like] = try await batch("feed_likes", session, posts.map(\.id),
+                select: "post_id", column: "post_id", filters: ["user_id": "eq." + session.userId.lowercased()])
+            liked = Set(likes.map(\.postId))
+        }
+        return posts.map { row in
+            var post = row
+            post.authorHandle = authors[row.authorId]?.handle ?? "unknown"
+            post.authorDisplayName = authors[row.authorId]?.displayName ?? ""
+            post.isLikedByMe = liked.contains(row.id)
+            // Never hand arbitrary author-supplied URLs to AVPlayer or AsyncImage.
+            post.audioUrl = validatedMedia(row.audioUrl, owner: row.authorId)
+            post.coverUrl = validatedMedia(row.coverUrl, owner: row.authorId)
+            return post
+        }
+    }
+
+    private func validatedMedia(_ value: String?, owner: String) -> String? {
+        guard let value, let root = try? config.root(), let url = URL(string: value),
+              let name = safeFileName(url.lastPathComponent),
+              value == "\(root.absoluteString)/storage/v1/object/public/feed-media/\(owner.lowercased())/\(name)"
+        else { return nil }
+        return value
+    }
+
+    private func safeFileName(_ name: String) -> String? {
+        guard !name.isEmpty, !name.hasPrefix("."), name.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0))
+        }) else { return nil }
+        return name
+    }
+
+    func uploadFeedMedia(session: AccountSession, objectPath: String, data: Data, contentType: String) async throws -> String {
+        let user = session.userId.lowercased()
+        let name = objectPath.hasPrefix(user + "/") ? String(objectPath.dropFirst(user.count + 1)) : objectPath
+        guard UUID(uuidString: user) != nil, let file = safeFileName(name) else {
+            throw AccountError.message("Invalid Feed upload path.")
+        }
+        guard !data.isEmpty, data.count <= 26_214_400 else {
+            throw AccountError.message("Media must fit the 25 MB Feed limit. Pick a shorter snippet.")
+        }
+        let path = "\(user)/\(file)"
+        _ = try await request("/storage/v1/object/feed-media/" + path, "POST", token: session.accessToken,
+                              body: data, uploadType: contentType)
+        return try config.root().absoluteString + "/storage/v1/object/public/feed-media/" + path
+    }
+
+    func removeFeedMedia(session: AccountSession, urls: [String]) async throws {
+        let paths = urls.compactMap { value -> String? in
+            guard let valid = validatedMedia(value, owner: session.userId), let url = URL(string: valid) else { return nil }
+            return session.userId.lowercased() + "/" + url.lastPathComponent
+        }
+        guard !paths.isEmpty else { return }
+        _ = try await request("/storage/v1/object/feed-media", "DELETE", token: session.accessToken,
+                              body: encode(["prefixes": paths]))
+    }
+
+    func createFeedPost(session: AccountSession, request: CreateFeedPostRequest) async throws -> FeedPost {
+        var insert = request
+        insert.authorId = session.userId.lowercased()
+        let data = try await self.request("/rest/v1/feed_posts", "POST", token: session.accessToken,
+                                          body: encode(insert), prefer: "return=representation")
+        var post: FeedPost = try first(data)
+        post.authorHandle = session.handle
+        post.authorDisplayName = session.displayName
+        return post
+    }
+
+    func deleteFeedPost(session: AccountSession, postId: String) async throws {
+        let data = try await request("/rest/v1/feed_posts", "DELETE", token: session.accessToken,
+            query: ["id": "eq." + postId, "author_id": "eq." + session.userId.lowercased()],
+            prefer: "return=representation")
+        let _: FeedPost = try first(data)
+    }
+
+    func toggleFeedLike(session: AccountSession, postId: String) async throws -> FeedLikeResult {
+        let data = try await request("/rest/v1/rpc/toggle_feed_like", "POST", token: session.accessToken,
+                                     body: encode(["p_post_id": postId]))
+        return try decode(data)
     }
 }

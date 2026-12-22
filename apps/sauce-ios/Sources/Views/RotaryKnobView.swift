@@ -161,7 +161,7 @@ struct RotaryRack: View {
             fine("Feedback", dsp.delayFeedback, 0...0.75, "%.2f") { $0.delayFeedback = $1 }
             Toggle("Ping-Pong", isOn: Binding(get: { dsp.delayPingPong }, set: { value in
                 store.editDSP { $0.delayPingPong = value }
-            }))
+            })).tint(Ink.active)
         }
     }
 

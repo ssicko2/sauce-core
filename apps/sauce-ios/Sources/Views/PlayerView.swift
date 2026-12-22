@@ -4,6 +4,7 @@ import UIKit
 struct PlayerView: View {
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var settings: AppAppearanceSettings
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showLyrics = false
 
     var body: some View {
@@ -14,41 +15,100 @@ struct PlayerView: View {
                     MixStudioView(track: track)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
-                    listening(track)
-                        .allowsHitTesting(!showLyrics)
-                        .accessibilityHidden(showLyrics)
-                    if showLyrics {
-                        LyricsOverlayView(isPresented: $showLyrics)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
+                    listeningStage(track)
                 }
+            } else if store.mixMode && !store.assets.isEmpty {
+                studioPicker
             } else {
-                VStack(spacing: 24) {
-                    Image("SauceLogoCutout").resizable().scaledToFit().frame(width: 176, height: 176)
-                        .background { EdgeBacklight() }
-                    Text("Ready to play").font(.title.bold())
-                    Button("Open Library") { store.tab = .library }.buttonStyle(ActionStyle(light: true))
-                }.padding(40)
+                GeometryReader { bounds in
+                    ScrollView {
+                        VStack(spacing: 24) {
+                            Image("SauceLogoCutout").resizable().scaledToFit().frame(width: 176, height: 176)
+                                .background { EdgeBacklight() }
+                            Text(store.mixMode ? "Add a track to mix" : "Ready to play").font(.title.bold())
+                            Button("Open Library") { store.tab = .library }.buttonStyle(ActionStyle(light: true))
+                            if store.mixMode { Button("Exit Mix") { store.mixMode = false } }
+                        }
+                        .padding(40).frame(maxWidth: 520, minHeight: bounds.size.height)
+                        .frame(maxWidth: .infinity)
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
             }
         }
-        .animation(.easeInOut(duration: 0.32), value: showLyrics)
         .animation(.easeInOut(duration: 0.35), value: store.mixMode)
-        .onChange(of: store.tab) { _, tab in if tab != .player { showLyrics = false } }
+        .onChange(of: store.mixMode) { _, active in if active { showLyrics = false } }
         .onChange(of: store.current?.sauceId) { _, id in if id == nil { store.mixMode = false } }
+    }
+
+    private var studioPicker: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Mix & Stems Studio").font(.title2.bold())
+                    Spacer()
+                    Button("Exit Mix") { store.mixMode = false }.buttonStyle(SmallPill())
+                }
+                Text("CHOOSE A TRACK").smallLabel()
+                ForEach(store.assets, id: \.sauceId) { asset in
+                    Button { store.select(asset) } label: {
+                        HStack(spacing: 14) {
+                            Thumbnail(asset: asset, side: 52)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(asset.displayTitle).font(.headline)
+                                Text(asset.displayArtist).font(.subheadline).foregroundStyle(Ink.secondary)
+                            }.lineLimit(1)
+                            Spacer()
+                            if store.loadingID == asset.sauceId { ProgressView() }
+                            else { Image(systemName: "play.fill") }
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(store.loadingID != nil)
+                }
+            }.padding(20).frame(maxWidth: 640).frame(maxWidth: .infinity)
+        }
+    }
+
+    private func listeningStage(_ track: FfiSauceAsset) -> some View {
+        GeometryReader { bounds in
+            let split = sizeClass == .regular && bounds.size.width >= 660
+            let panelWidth = split && showLyrics ? bounds.size.width / 2 : 0
+            HStack(spacing: 0) {
+                listening(track)
+                    .frame(width: bounds.size.width - panelWidth)
+                    .allowsHitTesting(split || !showLyrics)
+                    .accessibilityHidden(!split && showLyrics)
+                if split && showLyrics {
+                    LyricsOverlayView(isPresented: $showLyrics)
+                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(Ink.stroke))
+                        .padding(.vertical, 20).padding(.trailing, 20)
+                        .frame(width: panelWidth)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .overlay {
+                if !split && showLyrics {
+                    LyricsOverlayView(isPresented: $showLyrics)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.35), value: showLyrics)
+        }
     }
 
     private func listening(_ track: FfiSauceAsset) -> some View {
         GeometryReader { proxy in
             let compact = proxy.size.height < 705
             let controls: CGFloat = compact ? 344 : 382
-            let side = max(190, min(proxy.size.width - 56, proxy.size.height - controls, 460))
+            let side = max(180, min(proxy.size.width - 56, proxy.size.height - controls, 520))
             ScrollView {
                 VStack(spacing: 0) {
                     HStack {
                         Text("sauce.").font(.system(size: 25, weight: .black, design: .rounded).italic()).tracking(-1.3)
                         Spacer()
-                        Button { store.openEditor(track) } label: { Label("Edit Track", systemImage: "pencil") }
-                            .buttonStyle(SmallPill())
+                        if !store.sharedIDs.contains(track.sauceId) {
+                            Button { store.openEditor(track) } label: { Label("Edit Track", systemImage: "pencil") }
+                                .buttonStyle(SmallPill())
+                        }
                     }
                     Spacer(minLength: compact ? 12 : 20)
                     hero.frame(width: side, height: side)
@@ -64,16 +124,17 @@ struct PlayerView: View {
                     Scrubber().id(track.sauceId).padding(.top, 8)
                     Transport().padding(.vertical, compact ? 8 : 16)
                     HStack(spacing: 12) {
-                        Button { showLyrics = true } label: {
+                        Button { showLyrics.toggle() } label: {
                             Label("LYRICS", systemImage: "quote.bubble.fill")
-                        }
+                        }.buttonStyle(StagePill(active: showLyrics))
                         Button { store.mixMode = true } label: {
                             Label("MIX MODE", systemImage: "slider.horizontal.3")
-                        }
-                    }.buttonStyle(StagePill())
+                        }.buttonStyle(StagePill())
+                    }
                 }
                 .padding(.horizontal, 24).padding(.vertical, 12)
-                .frame(minHeight: proxy.size.height)
+                .frame(maxWidth: 580, minHeight: proxy.size.height)
+                .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize)
         }
@@ -238,7 +299,8 @@ private struct Scrubber: View {
     }
 }
 
-private struct Transport: View {
+struct Transport: View {
+    var condensed = false
     @EnvironmentObject private var store: SauceAppStore
     @Environment(\.signature) private var signature
 
@@ -258,7 +320,8 @@ private struct Transport: View {
                 Image(systemName: store.playing ? "pause.fill" : "play.fill")
                     .font(.system(size: 26, weight: .bold))
                     .offset(x: store.playing ? 0 : 2)
-                    .frame(width: 76, height: 76).foregroundStyle(signature.onAccentText)
+                    .frame(width: condensed ? 58 : 76, height: condensed ? 58 : 76)
+                    .foregroundStyle(signature.onAccentText)
                     .background(signature.accent, in: Circle())
                     .shadow(color: signature.accent.opacity(0.19), radius: 12, y: 6)
             }.accessibilityLabel(store.playing ? "Pause" : "Play")

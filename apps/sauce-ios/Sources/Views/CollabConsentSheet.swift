@@ -76,10 +76,17 @@ struct ConsentCard: View {
 struct CollabConsentSheet: View {
     @EnvironmentObject private var account: AccountSyncController
     @Environment(\.dismiss) private var dismiss
-    @State private var key = ""
+    @State private var key: String
+    @State private var autoPreview: Bool
+    @State private var opening = false
     @State private var preview: CollabDropPreview?
     @FocusState private var typing: Bool
     private var code: String { key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+
+    init(extraKey: String? = nil) {
+        _key = State(initialValue: extraKey ?? "")
+        _autoPreview = State(initialValue: extraKey != nil)
+    }
 
     var body: some View {
         NavigationStack {
@@ -87,6 +94,8 @@ struct CollabConsentSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if let preview {
                         ConsentCard(preview: preview, extraKey: code) { dismiss() }
+                    } else if autoPreview || opening {
+                        ProgressView("Opening drop…").frame(maxWidth: .infinity).padding(32)
                     } else {
                         VStack(alignment: .leading, spacing: 16) {
                             Image(systemName: "key.horizontal").font(.largeTitle)
@@ -102,7 +111,7 @@ struct CollabConsentSheet: View {
                             } label: {
                                 if account.busy { ProgressView() } else { Text("Preview Drop") }
                             }.buttonStyle(ActionStyle(light: true)).disabled(code.isEmpty || account.busy)
-                        }.studioGlass()
+                        }.studioGlass().disabled(account.busy)
                     }
                     AccountFeedback()
                 }.padding(18)
@@ -113,6 +122,16 @@ struct CollabConsentSheet: View {
         }
         .interactiveDismissDisabled(account.busy)
         .onAppear { account.clearFeedback() }
+        .onChange(of: account.busy, initial: true) { _, busy in
+            // A sign-in can finish before the account's device refresh.
+            guard autoPreview, !busy else { return }
+            autoPreview = false
+            opening = true
+            Task {
+                preview = await account.preview(key: code)
+                opening = false
+            }
+        }
         .presentationDragIndicator(.visible)
     }
 }

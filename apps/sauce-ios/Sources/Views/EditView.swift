@@ -74,7 +74,7 @@ struct EditView: View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    ScreenHeading(title: "Edit").id("top")
+                    Color.clear.frame(height: 1).id("top")
                     if let selection = selected {
                         selector(selection)
                         if store.sharedIDs.contains(selection.sauceId) {
@@ -102,7 +102,10 @@ struct EditView: View {
                         } description: {
                             Text("Add a song or beat to start editing.")
                         } actions: {
-                            Button("Open Library") { store.tab = .library }.buttonStyle(ActionStyle(light: true))
+                            Button("Open Library") {
+                                store.showingEditor = false
+                                store.tab = .library
+                            }.buttonStyle(ActionStyle(light: true))
                         }
                     }
                 }
@@ -122,6 +125,17 @@ struct EditView: View {
             .onChange(of: track?.sauceId) { _, _ in scroll(reader) }
             .onChange(of: store.editorRequest?.id, initial: true) { _, _ in scroll(reader) }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Text("Edit Track & Lyrics").font(.title2.bold())
+                Spacer()
+                Button("Done") { store.showingEditor = false }
+                    .font(.headline).frame(minHeight: 44).disabled(busy || store.savingID != nil)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            .background(Ink.chrome)
+        }
+        .interactiveDismissDisabled(busy || store.savingID != nil)
         .photosPicker(isPresented: $photoPicker, selection: $photo, matching: .images)
         .onChange(of: photo) { _, selection in
             guard let selection else { return }
@@ -258,7 +272,7 @@ struct EditView: View {
                 .scrollContentBackground(.hidden).frame(minHeight: 270).padding(9)
                 .background(Ink.recessed, in: RoundedRectangle(cornerRadius: 14))
                 .accessibilityLabel("Lyrics text")
-            Toggle("Write sidecar .lrc file", isOn: $sidecar).font(.subheadline).disabled(!timed)
+            Toggle("Write sidecar .lrc file", isOn: $sidecar).tint(Ink.active).font(.subheadline).disabled(!timed)
             if track?.lrcPath != nil && !(timed && sidecar) {
                 Text("This saves embedded lyrics only. Playback will still use the existing .lrc file.")
                     .font(.caption).foregroundStyle(Ink.secondary)

@@ -22,9 +22,19 @@ enum Ink {
     static let secondary = adaptive(dark: 0xA1A1AA, light: 0x52525B)
     static let muted = adaptive(dark: 0x636369, light: 0x71717A)
     static let active = rgb(0x22C55E)
+    static let createFill = adaptive(dark: 0xF5F5F7, light: 0x18181B)
+    static let createGlyph = adaptive(dark: 0x0E0E10, light: 0xFFFFFF)
 }
 
 extension View {
+    func floatingChrome(radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(Ink.chrome.opacity(0.76), in: shape)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Ink.stroke, lineWidth: 0.8).allowsHitTesting(false))
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+    }
+
     func studioGlass() -> some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
         return padding(16).background(Ink.glass, in: shape).background(.ultraThinMaterial, in: shape)
@@ -65,15 +75,16 @@ struct ActionStyle: ButtonStyle {
 
 struct ScreenHeading: View {
     let title: String
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showSettings = false
 
     var body: some View {
         HStack {
             Text(title).font(.system(size: 36, weight: .bold)).tracking(-1.4)
             Spacer()
-            Image("SauceLogoCutout").resizable().scaledToFit()
-                .frame(width: 28, height: 28).accessibilityHidden(true)
-            if title == "Sync" || title == "Library" {
+            if sizeClass != .regular {
+                Image("SauceLogoCutout").resizable().scaledToFit()
+                    .frame(width: 28, height: 28).accessibilityHidden(true)
                 Button { showSettings = true } label: {
                     Image(systemName: "gearshape").font(.body.weight(.medium))
                         .frame(width: 40, height: 40).background(Ink.recessed, in: Circle())

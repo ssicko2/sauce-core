@@ -19,6 +19,7 @@ final class AccountSyncController: ObservableObject {
 
     private let factory: (SupabaseConfig) -> any AccountBackendProtocol
     private var backend: any AccountBackendProtocol
+    private var tokenRefresh: Task<AccountSession, Error>?
     private var bridge: SauceCore?
     private weak var sync: SyncController?
     private var libraryChanged: (() -> Void)?
@@ -68,8 +69,8 @@ final class AccountSyncController: ObservableObject {
         session = current
     }
 
-    // Every user action and lifecycle refresh takes this gate. In particular,
-    // a rotating refresh token is never consumed by two parallel requests.
+    // Serialize pairing and membership changes. Feed requests can run while
+    // another device is transferring audio, sharing the token refresh below.
     @discardableResult
     private func perform<T>(_ action: () async throws -> T) async -> T? {
         guard !busy else { return nil }
@@ -97,18 +98,38 @@ final class AccountSyncController: ObservableObject {
         }
     }
 
-    private func authorized<T>(_ call: (any AccountBackendProtocol, AccountSession) async throws -> T) async throws -> T {
+    private func renew(_ previous: AccountSession) async throws -> AccountSession {
+        guard let latest = session, latest.userId == previous.userId else { throw CancellationError() }
+        if latest.accessToken != previous.accessToken { return latest }
+        if let tokenRefresh { return try await tokenRefresh.value }
+        let task = Task<AccountSession, Error> {
+            defer { tokenRefresh = nil }
+            let fresh = try await backend.refreshSession(latest)
+            guard session?.refreshToken == latest.refreshToken else { throw CancellationError() }
+            try persist(fresh)
+            return fresh
+        }
+        tokenRefresh = task
+        return try await task.value
+    }
+
+    func authorized<T>(_ call: (any AccountBackendProtocol, AccountSession) async throws -> T) async throws -> T {
         guard var current = session else { throw AccountError.message("Sign in to sync your account.") }
         if current.expiresAt.timeIntervalSinceNow <= 90 {
-            current = try await backend.refreshSession(current)
-            try persist(current)
+            current = try await renew(current)
         }
         do { return try await call(backend, current) }
         catch AccountError.unauthorized {
-            let refreshed = try await backend.refreshSession(current)
-            try persist(refreshed)
+            let refreshed = try await renew(current)
             return try await call(backend, refreshed)
         }
+    }
+
+    func feedPage(filter: FeedFilter, limit: Int, offset: Int) async throws -> [FeedPost] {
+        if session == nil {
+            return try await backend.listFeedPosts(session: nil, filter: filter, limit: limit, offset: offset)
+        }
+        return try await authorized { try await $0.listFeedPosts(session: $1, filter: filter, limit: limit, offset: offset) }
     }
 
     func authenticate(email: String, password: String, handle: String?, displayName: String) async {
@@ -328,7 +349,7 @@ final class AccountSyncController: ObservableObject {
             outgoing[index] = RemoteCollabDrop(id: old.id, ownerId: old.ownerId, title: old.title,
                 extraKey: old.extraKey, senderNodeId: old.senderNodeId, scopedTicket: drop.scopedTicket,
                 trackManifest: manifest, maxRecipients: old.maxRecipients, version: drop.version,
-                isActive: active, updatedAt: Date())
+                isActive: active, updatedAt: Date(), expiresAt: old.expiresAt)
         }
     }
 

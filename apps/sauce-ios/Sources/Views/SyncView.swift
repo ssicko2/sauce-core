@@ -15,25 +15,42 @@ struct SyncView: View {
     @State private var manual = false
     @State private var forget: AccountDevice?
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
     var body: some View {
-        List {
-            Group {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
                 ScreenHeading(title: "Sync")
-                accountHeader
-                AccountFeedback()
-                if account.session != nil { pendingInvites }
-                if account.session != nil { devicesCard }
-                DisclosureGroup("Manual / PC CLI Pairing", isExpanded: $manual) {
-                    manualPanel.padding(.top, 14)
-                }.font(.subheadline.bold()).padding(16).obsidianPanel()
-                if account.session != nil { dropsSection }
-                if account.session == nil { statusCard }
+                if sizeClass == .regular {
+                    HStack(alignment: .top, spacing: 20) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            accountHeader
+                            AccountFeedback()
+                            devicePanels
+                            activity
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 18) {
+                            if account.session != nil {
+                                pendingInvites
+                                dropsSection
+                            } else {
+                                signedOutDrops
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    accountHeader
+                    AccountFeedback()
+                    if account.session != nil { pendingInvites }
+                    devicePanels
+                    if account.session != nil { dropsSection }
+                    activity
+                }
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 14, trailing: 18))
-            .listRowBackground(Color.clear).listRowSeparator(.hidden)
-            activity
+            .padding(.horizontal, 20).padding(.bottom, 24)
+            .frame(maxWidth: 1200).frame(maxWidth: .infinity)
         }
-        .listStyle(.plain).scrollContentBackground(.hidden).clipped()
+        .clipped()
         .background { Ink.canvas.ignoresSafeArea() }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await account.refresh() }
@@ -50,6 +67,23 @@ struct SyncView: View {
         } message: { _ in
             Text("This unpairs the device here. It can register again if it is still signed in.")
         }
+    }
+
+    @ViewBuilder private var devicePanels: some View {
+        if account.session != nil { devicesCard }
+        else { statusCard }
+        DisclosureGroup("Manual / PC CLI Pairing", isExpanded: $manual) {
+            manualPanel.padding(.top, 14)
+        }.font(.subheadline.bold()).padding(16).obsidianPanel()
+    }
+
+    private var signedOutDrops: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Collab Drops", systemImage: "key.fill").font(.title2.bold())
+            Text("Sign in to review invites, redeem an Extra Key, or send a private selection of tracks.")
+                .font(.subheadline).foregroundStyle(Ink.secondary)
+            Button("Sign In for Collabs") { auth = true }.buttonStyle(ActionStyle())
+        }.studioGlass()
     }
 
     @ViewBuilder private var accountHeader: some View {
@@ -91,7 +125,7 @@ struct SyncView: View {
     private var devicesCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("My Account Devices", systemImage: "desktopcomputer").font(.headline)
-            Toggle("Sync Enabled", isOn: enableBinding).font(.subheadline)
+            Toggle("Sync Enabled", isOn: enableBinding).tint(Ink.active).font(.subheadline)
                 .disabled(sync.busy || account.busy)
             if account.devices.isEmpty {
                 Text("Enable sync to register this device.").font(.footnote).foregroundStyle(Ink.secondary)
@@ -135,9 +169,9 @@ struct SyncView: View {
     private var dropsSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Collab Drops").font(.title2.bold()).tracking(-0.6)
-            HStack(spacing: 8) {
-                Button("New Drop (Extra Key)") { creating = true }.buttonStyle(ActionStyle(light: true))
-                Button("Redeem Extra Key") { redeeming = true }.buttonStyle(ActionStyle())
+            ViewThatFits(in: .horizontal) {
+                dropActions(horizontal: true).fixedSize(horizontal: true, vertical: false)
+                dropActions(horizontal: false)
             }.disabled(account.busy || sync.busy)
             Text("OUTGOING DROPS").smallLabel()
             if account.outgoing.isEmpty { empty("Pick a few tracks to start your first drop.") }
@@ -160,6 +194,14 @@ struct SyncView: View {
             Text("INCOMING DROPS").smallLabel()
             if account.accepted.isEmpty { empty("Accepted drops will appear here and in Library → Shared.") }
             ForEach(account.accepted) { incomingCard($0) }
+        }
+    }
+
+    private func dropActions(horizontal: Bool) -> some View {
+        let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
+        return layout {
+            Button("New Drop (Extra Key)") { creating = true }.buttonStyle(ActionStyle(light: true))
+            Button("Redeem Extra Key") { redeeming = true }.buttonStyle(ActionStyle())
         }
     }
 
@@ -214,7 +256,8 @@ struct SyncView: View {
     }
 
     private var activity: some View {
-        Section {
+        LazyVStack(alignment: .leading, spacing: 10) {
+            Text("SYNC ACTIVITY").smallLabel()
             ForEach(sync.transfers) { transfer in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -223,9 +266,9 @@ struct SyncView: View {
                         Text(transfer.fraction, format: .percent.precision(.fractionLength(0)))
                     }.font(.caption.monospacedDigit())
                     ProgressView(value: transfer.fraction)
-                }.listRowBackground(Ink.card)
+                }.padding(14).obsidianPanel(radius: 16)
             }
-            if sync.activity.isEmpty { empty("Pair or sync to see activity here.").listRowBackground(Color.clear) }
+            if sync.activity.isEmpty { empty("Pair or sync to see activity here.") }
             ForEach(sync.activity) { entry in
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(entry.date, format: .dateTime.hour().minute().second())
@@ -233,9 +276,9 @@ struct SyncView: View {
                     Text(entry.text)
                         .font(.footnote).foregroundStyle(entry.isError ? Color.red : Ink.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(.vertical, 5).listRowBackground(Color.clear)
+                }.padding(.vertical, 5)
             }
-        } header: { Text("SYNC ACTIVITY").smallLabel() }
+        }
     }
 
     private var statusCard: some View {
@@ -271,9 +314,9 @@ struct SyncView: View {
                 }
             }
             Divider()
-            Toggle("Sync Enabled", isOn: enableBinding)
-            .font(.subheadline.weight(.medium))
-            .disabled(sync.busy)
+            Toggle("Sync Enabled", isOn: enableBinding).tint(Ink.active)
+                .font(.subheadline.weight(.medium))
+                .disabled(sync.busy)
             Button {
                 if account.session == nil { sync.run(.pull) }
                 else { Task { await account.refresh(start: true) } }
@@ -289,7 +332,7 @@ struct SyncView: View {
     private var pairingCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Pair with PC").font(.headline)
-            Text("Pair only with a trusted device. Two-way peers can receive your whole library and future edits. A send-only PC can only send tracks to this iPhone.")
+            Text("Pair only with a trusted device. Two-way peers can receive your whole library and future edits. A send-only PC can only send tracks to this device.")
                 .font(.footnote).foregroundStyle(Ink.secondary)
             SecureField("sauce-pair://…", text: $sync.ticket)
                 .font(.subheadline.monospaced())

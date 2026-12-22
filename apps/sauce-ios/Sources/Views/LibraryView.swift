@@ -24,46 +24,51 @@ extension FfiSauceAsset {
 }
 
 struct LibraryView: View {
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var account: AccountSyncController
     @EnvironmentObject private var sync: SyncController
     @State private var shared = false
     @Environment(\.signature) private var signature
     @State private var picking = false
-    @State private var folderMode = false
     @State private var query = ""
     @State private var filter = LibraryFilter.all
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    ScreenHeading(title: "Library")
-                    librarySwitcher
-                    if shared {
-                        sharedDrops
-                    } else {
-                        actions
-                        PlaylistsView()
-                        search
-                        tracks
+        GeometryReader { bounds in
+            let wide = sizeClass == .regular && bounds.size.width >= 680
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        HStack(spacing: 16) {
+                            ScreenHeading(title: "Library")
+                            if wide && !shared {
+                                actions.frame(maxWidth: 400).padding(.top, 12)
+                            }
+                        }
+                        librarySwitcher.frame(maxWidth: wide ? 390 : .infinity)
+                        if shared {
+                            sharedDrops(wide: wide)
+                        } else {
+                            if !wide { actions }
+                            PlaylistsView()
+                            search
+                            tracks(wide: wide)
+                        }
                     }
+                    .padding(.horizontal, wide ? 26 : 20).padding(.bottom, 24)
+                    .frame(maxWidth: 1200).frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 20).padding(.bottom, 24)
+                .scrollDismissesKeyboard(.interactively)
+                .clipped()
+                .background { Ink.canvas.ignoresSafeArea() }
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: FfiPlaylist.self) { PlaylistDetail(playlist: $0) }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .clipped()
-            .background { Ink.canvas.ignoresSafeArea() }
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: FfiPlaylist.self) { PlaylistDetail(playlist: $0) }
         }
-        .fileImporter(isPresented: $picking,
-                      allowedContentTypes: folderMode ? [.folder] : FilesBookmarkManager.audioTypes,
-                      allowsMultipleSelection: !folderMode) { result in
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
             switch result {
-            case .success(let urls):
-                if folderMode, let folder = urls.first { store.updateLibrary(.folder(folder)) }
-                else if !urls.isEmpty { store.updateLibrary(.files(urls)) }
+            case .success(let folder): store.updateLibrary(.folder(folder))
             case .failure(let error):
                 store.message = error.localizedDescription
             }
@@ -91,7 +96,7 @@ struct LibraryView: View {
         }.padding(4).background(Ink.recessed, in: Capsule())
     }
 
-    @ViewBuilder private var sharedDrops: some View {
+    @ViewBuilder private func sharedDrops(wide: Bool) -> some View {
         AccountFeedback()
         if store.sharedCollections.isEmpty {
             VStack(spacing: 14) {
@@ -122,10 +127,12 @@ struct LibraryView: View {
                 }
                 if collection.tracks.isEmpty {
                     Text("No tracks downloaded.").font(.subheadline).foregroundStyle(Ink.secondary)
+                } else if wide {
+                    TrackTableHeading(count: collection.tracks.count)
                 }
                 ForEach(collection.tracks, id: \.sauceId) { asset in
                     Divider()
-                    TrackRow(asset: asset, queue: collection.tracks)
+                    TrackRow(asset: asset, queue: collection.tracks, wide: wide)
                 }
             }.padding(15).obsidianPanel()
         }
@@ -134,12 +141,10 @@ struct LibraryView: View {
     private var actions: some View {
         HStack(spacing: 8) {
             Button {
-                folderMode = false
-                picking = true
+                store.importingAudio = true
             } label: { Label("Import Files", systemImage: "plus") }
             .buttonStyle(ActionStyle(light: true))
             Button {
-                folderMode = true
                 picking = true
             } label: { Label("Link Folder", systemImage: "folder.badge.plus") }
             .buttonStyle(ActionStyle())
@@ -180,7 +185,7 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder private var tracks: some View {
+    @ViewBuilder private func tracks(wide: Bool) -> some View {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let personal = store.personalAssets
         let results = personal.filter { filter.includes($0) && $0.matches(term) }
@@ -195,14 +200,44 @@ struct LibraryView: View {
             ContentUnavailableView("No matches", systemImage: "magnifyingglass",
                                    description: Text("Try a different search or filter."))
         } else {
-            Text(results.count == 1 ? "1 TRACK" : "\(results.count) TRACKS").smallLabel()
+            TrackTableHeading(count: results.count, wide: wide)
             LazyVStack(spacing: 0) {
                 ForEach(results, id: \.sauceId) { asset in
-                    TrackRow(asset: asset, queue: results)
+                    TrackRow(asset: asset, queue: results, wide: wide)
                     Divider().overlay(Ink.stroke).padding(.leading, 74)
                 }
             }.padding(.top, -14)
         }
+    }
+}
+
+private struct TrackTableHeading: View {
+    let count: Int
+    var wide = true
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(count == 1 ? "1 TRACK" : "\(count) TRACKS").smallLabel()
+            Spacer(minLength: 0)
+            if wide {
+                TrackColumns(asset: nil).smallLabel()
+                Color.clear.frame(width: 24, height: 1)
+            }
+        }
+    }
+}
+
+private struct TrackColumns: View {
+    let asset: FfiSauceAsset?
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(asset.map { $0.album.isEmpty ? "—" : $0.album } ?? "ALBUM")
+                .frame(width: 124, alignment: .leading)
+            Text(asset?.formatLabel ?? "FORMAT").frame(width: 74, alignment: .leading)
+            Text(asset.map { playbackTime($0.durationSecs) } ?? "TIME")
+                .monospacedDigit().frame(width: 54, alignment: .trailing)
+        }.lineLimit(1).foregroundStyle(Ink.secondary)
     }
 }
 
@@ -224,6 +259,7 @@ struct Thumbnail: View {
 struct TrackRow: View {
     let asset: FfiSauceAsset
     let queue: [FfiSauceAsset]
+    var wide = false
     @EnvironmentObject private var store: SauceAppStore
     @Environment(\.signature) private var signature
     @State private var addToList = false
@@ -238,20 +274,23 @@ struct TrackRow: View {
                     Text(asset.displayTitle).font(.headline).lineLimit(1)
                     Text(asset.displayArtist).font(.subheadline).lineLimit(1).foregroundStyle(Ink.secondary)
                     HStack(spacing: 5) {
-                        Badge(text: "\(asset.formatLabel) · v\(asset.version)")
+                        Badge(text: wide ? "v\(asset.version)" : "\(asset.formatLabel) · v\(asset.version)")
                         if store.sharedIDs.contains(asset.sauceId) { Badge(text: "SHARED", highlighted: true) }
                         else if asset.source == .synced { Badge(text: "SYNCED", highlighted: true) }
                         if asset.lyricsMode == .synced { Badge(text: "LRC") }
                     }
                 }
                 Spacer(minLength: 0)
-                if store.loadingID == asset.sauceId {
-                    ProgressView()
-                } else {
-                    Image(systemName: selected && store.playing ? "waveform" : "play.fill")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(selected ? signature.accent : Ink.secondary)
-                }
+                if wide { TrackColumns(asset: asset).font(.subheadline) }
+                Group {
+                    if store.loadingID == asset.sauceId {
+                        ProgressView()
+                    } else {
+                        Image(systemName: selected && store.playing ? "waveform" : "play.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(selected ? signature.accent : Ink.secondary)
+                    }
+                }.frame(width: 24)
             }.padding(.vertical, 12).contentShape(Rectangle())
         }
         .buttonStyle(.plain)

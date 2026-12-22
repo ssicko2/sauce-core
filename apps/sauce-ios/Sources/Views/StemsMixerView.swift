@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct StemsMixerView: View {
     let snapshot: FfiPlaybackSnapshot
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @EnvironmentObject private var store: SauceAppStore
     @EnvironmentObject private var settings: AppAppearanceSettings
     @Environment(\.signature) private var signature
@@ -92,6 +93,7 @@ struct StemsMixerView: View {
                 Button("Load Cached Stems") { store.loadTrackStems() }.buttonStyle(SmallPill())
             }
             Toggle("Auto-load cached stems", isOn: $autoLoad)
+                .tint(Ink.active)
                 .font(.subheadline)
                 .onChange(of: autoLoad) { _, enabled in
                     if enabled && !store.stemsLoaded { store.loadTrackStems() }
@@ -149,7 +151,7 @@ struct StemsMixerView: View {
                     setGain(i, next)
                 })
             }
-            .frame(height: 124).accessibilityElement(children: .ignore)
+            .frame(height: sizeClass == .regular ? 184 : 124).accessibilityElement(children: .ignore)
             .accessibilityLabel("\(names[i]) gain")
             .accessibilityValue("\(Int((strip.gain * 100).rounded())) percent")
             .accessibilityAdjustableAction { setGain(i, strip.gain + ($0 == .increment ? 0.05 : -0.05)) }
@@ -170,7 +172,7 @@ struct StemsMixerView: View {
         Button {
             store.setStemMixParams { mix in change(&mix[keyPath: strips[i]]) }
         } label: {
-            Text(title).font(.caption.bold()).frame(maxWidth: .infinity, minHeight: 34)
+            Text(title).font(.caption.bold()).frame(maxWidth: .infinity, minHeight: sizeClass == .regular ? 44 : 34)
                 .foregroundStyle(selected ? signature.onAccentText : Ink.secondary)
                 .background(selected ? signature.accent : Ink.card, in: Capsule())
         }

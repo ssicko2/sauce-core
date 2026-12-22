@@ -17,7 +17,9 @@ struct SauceApp: App {
                 .environmentObject(store.clock)
                 .environmentObject(store.sync)
                 .environmentObject(store.account)
+                .environmentObject(store.feed)
                 .preferredColorScheme(appearance.themeMode.scheme)
+                .toggleStyle(.switch)
                 .tint(colors.accent)
                 .animation(.easeInOut(duration: 0.65), value: colors.accent)
                 .task { await store.start() }
